@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(infer_runtime VERSION 0.2.0 LANGUAGES CXX)
+project(infer_runtime VERSION 0.3.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -10,6 +10,8 @@ option(INFER_BUILD_PYTHON "Build pybind11 Python bindings if pybind11 is availab
 
 add_library(infer_core STATIC
     cpp/src/memory_pool.cpp
+    cpp/src/http_parser.cpp
+    cpp/src/json_request.cpp
     cpp/src/kv_cache.cpp
     cpp/src/quant_kernels.cpp
     cpp/src/scheduler.cpp
@@ -45,7 +47,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     target_link_libraries(infer_server PRIVATE infer_server_lib)
 endif()
 
-add_executable(test_engine cpp/tests/test_engine.cpp)
+add_executable(test_engine cpp/tests/test_engine.cpp cpp/tests/test_adversarial.cpp)
 target_compile_options(test_engine PRIVATE -Wall -Wextra -Wpedantic)
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     target_link_libraries(test_engine PRIVATE infer_server_lib)

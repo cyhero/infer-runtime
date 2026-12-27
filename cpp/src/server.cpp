@@ -9,6 +9,7 @@
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <sstream>
+#include <algorithm>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -308,6 +309,7 @@ void InferenceServer::serve_forever() {
             }
         }
         drain_pending_writes();
+        check_timeouts();
     }
     std::vector<int> fds;
     fds.reserve(conns_.size());
@@ -342,6 +344,7 @@ void InferenceServer::accept_connections() {
         Connection c;
         c.fd = cfd;
         c.generation = next_conn_generation_++;
+        c.last_activity = std::chrono::steady_clock::now();
         conns_.emplace(cfd, std::move(c));
         backend_->add_fd(cfd, EPOLLIN);
     }
@@ -452,7 +455,7 @@ std::string InferenceServer::build_http_response(int status,
         << "Content-Type: " << content_type << "\r\n"
         << "Content-Length: " << body.size() << "\r\n"
         << "Connection: " << (keep_alive ? "keep-alive" : "close") << "\r\n"
-        << "X-Infer-Engine: infer-runtime/0.2.0\r\n\r\n"
+        << "X-Infer-Engine: infer-runtime/0.3.0\r\n\r\n"
         << body;
     return oss.str();
 }
@@ -464,17 +467,21 @@ void InferenceServer::handle_read(int fd) {
     }
     auto& conn = it->second;
 
+    const std::size_t buf_cap =
+        cfg_.parse_limits.max_header_bytes + cfg_.parse_limits.max_body_bytes + 64 * 1024;
     char buf[4096];
     for (;;) {
         const ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
         if (n > 0) {
+            const auto now = std::chrono::steady_clock::now();
+            conn.last_activity = now;
+            if (!conn.request_pending && !conn.in_flight) {
+                conn.request_pending = true;
+                conn.request_start = now;
+            }
             conn.read_buf.append(buf, static_cast<std::size_t>(n));
-            if (conn.read_buf.size() > 1024 * 1024) {
-                conn.write_buf += build_http_response(
-                    413, "Payload Too Large", "application/json",
-                    "{\"error\":\"request exceeds 1MiB limit\"}", false);
-                conn.close_after_write = true;
-                handle_write(fd);
+            if (conn.read_buf.size() > buf_cap) {
+                reject_request(fd, 413, "Payload Too Large", "request exceeds size limit");
                 return;
             }
         } else if (n == 0) {
@@ -492,6 +499,73 @@ void InferenceServer::handle_read(int fd) {
     process_read_buffer(fd);
 }
 
+void InferenceServer::reject_request(int fd, int status, const char* reason, const std::string& message) {
+    auto it = conns_.find(fd);
+    if (it == conns_.end()) {
+        return;
+    }
+    auto& conn = it->second;
+    conn.read_buf.clear();
+    conn.write_buf += build_http_response(status, reason, "application/json",
+                                          "{\"error\":\"" + json_escape(message) + "\"}", false);
+    conn.close_after_write = true;
+    handle_write(fd);
+}
+
+void InferenceServer::check_timeouts() {
+    if (conns_.empty()) {
+        return;
+    }
+    const auto now = std::chrono::steady_clock::now();
+    auto expired = [&](const Connection& c) {
+        if (c.in_flight || c.close_after_write) {
+            return false;  // response generation in progress; not the client's fault
+        }
+        auto ms_since = [&](std::chrono::steady_clock::time_point t) {
+            return std::chrono::duration_cast<std::chrono::milliseconds>(now - t).count();
+        };
+        if (cfg_.idle_timeout_ms > 0 &&
+            ms_since(c.last_activity) >= static_cast<long long>(cfg_.idle_timeout_ms)) {
+            return true;
+        }
+        if (c.request_pending) {
+            if (cfg_.request_timeout_ms > 0 &&
+                ms_since(c.request_start) >= static_cast<long long>(cfg_.request_timeout_ms)) {
+                return true;
+            }
+            const bool headers_done = c.read_buf.find("\r\n\r\n") != std::string::npos;
+            if (!headers_done && cfg_.header_timeout_ms > 0 &&
+                ms_since(c.request_start) >= static_cast<long long>(cfg_.header_timeout_ms)) {
+                return true;
+            }
+        }
+        return false;
+    };
+    std::vector<int> victims;
+    for (const auto& kv : conns_) {
+        if (expired(kv.second)) {
+            victims.push_back(kv.first);
+        }
+    }
+    for (int fd : victims) {
+        auto it = conns_.find(fd);
+        if (it == conns_.end()) {
+            continue;
+        }
+        auto& conn = it->second;
+        if (conn.write_offset < conn.write_buf.size()) {
+            close_connection(fd);  // peer is not reading; drop it
+            continue;
+        }
+        // Best-effort 408, then close once flushed.
+        conn.write_buf += build_http_response(408, "Request Timeout", "application/json",
+                                              "{\"error\":\"request timeout\"}", false);
+        conn.close_after_write = true;
+        conn.read_buf.clear();
+        handle_write(fd);
+    }
+}
+
 void InferenceServer::process_read_buffer(int fd) {
     auto it = conns_.find(fd);
     if (it == conns_.end()) {
@@ -503,61 +577,36 @@ void InferenceServer::process_read_buffer(int fd) {
     }
 
     while (!conn.in_flight) {
-        const auto hdr_end = conn.read_buf.find("\r\n\r\n");
-        if (hdr_end == std::string::npos) {
+        if (conn.read_buf.empty()) {
+            conn.request_pending = false;
             return;
         }
-        const std::string header_block = conn.read_buf.substr(0, hdr_end);
-        const auto first_crlf = header_block.find("\r\n");
-        const std::string req_line =
-            (first_crlf == std::string::npos) ? header_block : header_block.substr(0, first_crlf);
-
-        std::istringstream rl(req_line);
-        std::string method, target, version;
-        rl >> method >> target >> version;
-
-        std::size_t content_length = 0;
-        bool keep_alive = (version != "HTTP/1.0");
-        std::istringstream hs(header_block.substr(
-            first_crlf == std::string::npos ? header_block.size() : first_crlf + 2));
-        std::string line;
-        while (std::getline(hs, line)) {
-            if (!line.empty() && line.back() == '\r') {
-                line.pop_back();
-            }
-            const auto colon = line.find(':');
-            if (colon == std::string::npos) {
-                continue;
-            }
-            std::string k = line.substr(0, colon);
-            std::string v = line.substr(colon + 1);
-            while (!v.empty() && (v.front() == ' ' || v.front() == '\t')) {
-                v.erase(v.begin());
-            }
-            for (char& ch : k) {
-                if (ch >= 'A' && ch <= 'Z') {
-                    ch = static_cast<char>(ch - 'A' + 'a');
-                }
-            }
-            if (k == "content-length") {
-                content_length = static_cast<std::size_t>(std::strtoull(v.c_str(), nullptr, 10));
-            } else if (k == "connection") {
-                if (v.find("close") != std::string::npos || v.find("Close") != std::string::npos) {
-                    keep_alive = false;
-                }
-            }
+        if (!conn.request_pending) {
+            conn.request_pending = true;
+            conn.request_start = std::chrono::steady_clock::now();
         }
-
-        const std::size_t total_needed = hdr_end + 4 + content_length;
-        if (conn.read_buf.size() < total_needed) {
+        HttpParsedRequest req = parse_http_request(conn.read_buf, cfg_.parse_limits);
+        if (req.status == HttpParseStatus::Incomplete) {
             return;
         }
-        const std::string body = conn.read_buf.substr(hdr_end + 4, content_length);
-        conn.read_buf.erase(0, total_needed);
-        conn.keep_alive = keep_alive;
+        if (req.status == HttpParseStatus::Error) {
+            reject_request(fd, req.error_status, req.error_reason, req.error_message);
+            return;
+        }
+        if (req.consumed > conn.read_buf.size()) {
+            close_connection(fd);
+            return;
+        }
+        conn.read_buf.erase(0, req.consumed);
+        conn.keep_alive = req.keep_alive;
+        conn.request_pending = !conn.read_buf.empty();
+        conn.request_start = std::chrono::steady_clock::now();
 
-        dispatch_http_request(conn, method, target, header_block, body);
+        dispatch_http_request(conn, req.method, req.target, req.header_block, req.body);
         if (conns_.find(fd) == conns_.end()) {
+            return;
+        }
+        if (conn.close_after_write) {
             return;
         }
     }
@@ -609,10 +658,43 @@ void InferenceServer::dispatch_http_request(Connection& conn,
     }
 
     if (method == "POST" && target == "/v1/completions") {
-        const std::string prompt = extract_json_string(body, "prompt");
-        const std::size_t max_tokens =
-            std::clamp<std::size_t>(extract_json_uint(body, "max_tokens", 8), 1, 128);
-        const bool stream = extract_json_bool(body, "stream", false);
+        std::size_t max_tokens = 8;
+        std::string prompt;
+        bool stream = false;
+        if (!body.empty()) {
+            const CompletionRequestJson parsed = parse_completion_json(body);
+            if (!parsed.valid) {
+                const int fd = conn.fd;
+                conn.write_buf += build_http_response(
+                    400, "Bad Request", "application/json",
+                    parsed.too_deep ? "{\"error\":\"JSON nesting too deep\"}"
+                                    : "{\"error\":\"invalid JSON body\"}",
+                    false);
+                conn.close_after_write = true;
+                handle_write(fd);
+                return;
+            }
+            if (parsed.has_max_tokens) {
+                if (!parsed.max_tokens_valid) {
+                    const int fd = conn.fd;
+                    conn.write_buf += build_http_response(
+                        400, "Bad Request", "application/json",
+                        "{\"error\":\"max_tokens must be a non-negative integer\"}", false);
+                    conn.close_after_write = true;
+                    handle_write(fd);
+                    return;
+                }
+                max_tokens = static_cast<std::size_t>(std::min<std::uint64_t>(parsed.max_tokens, 128));
+                if (max_tokens == 0) {
+                    max_tokens = 1;
+                }
+            }
+            prompt = parsed.prompt;
+            stream = parsed.stream;
+        }
+        (void)extract_json_uint;
+        (void)extract_json_string;
+        (void)extract_json_bool;
 
         auto req = std::make_shared<InferenceRequest>();
         req->prompt = prompt.empty() ? "infer runtime" : prompt;

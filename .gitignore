@@ -12,3 +12,4 @@ dist/
 *.sarif
 __pycache__/
 .DS_Store
+build-fuzz/

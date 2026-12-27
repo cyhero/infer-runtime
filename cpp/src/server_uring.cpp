@@ -357,6 +357,7 @@ void InferenceServer::serve_uring() {
         Connection c;
         c.fd = cfd;
         c.generation = next_conn_generation_++;
+        c.last_activity = std::chrono::steady_clock::now();
         conns_.emplace(cfd, std::move(c));
         arm_recv(cfd);
     };
@@ -438,15 +439,21 @@ void InferenceServer::serve_uring() {
                     continue;
                 }
                 if (res > 0) {
+                    {
+                        const auto now = std::chrono::steady_clock::now();
+                        conn.last_activity = now;
+                        if (!conn.request_pending && !conn.in_flight) {
+                            conn.request_pending = true;
+                            conn.request_start = now;
+                        }
+                    }
                     conn.read_buf.append(src, static_cast<std::size_t>(res));
                     release_buf(idx);
                     conn.recv_buf_idx = -1;
-                    if (conn.read_buf.size() > 1024 * 1024) {
-                        conn.write_buf += build_http_response(
-                            413, "Payload Too Large", "application/json",
-                            "{\"error\":\"request exceeds 1MiB limit\"}", false);
-                        conn.close_after_write = true;
-                        handle_write(fd);
+                    const std::size_t buf_cap = cfg_.parse_limits.max_header_bytes +
+                                               cfg_.parse_limits.max_body_bytes + 64 * 1024;
+                    if (conn.read_buf.size() > buf_cap) {
+                        reject_request(fd, 413, "Payload Too Large", "request exceeds size limit");
                         continue;
                     }
                     process_read_buffer(fd);
@@ -500,6 +507,7 @@ void InferenceServer::serve_uring() {
 
         // Safety net: responses produced while handling CQEs are drained here too.
         drain_pending_writes();
+        check_timeouts();
     }
 
     // Shutdown: close all connections and wait for outstanding completions so

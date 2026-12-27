@@ -10,6 +10,7 @@
 #include <string>
 #include <unordered_map>
 #include <vector>
+#include "infer/http_parser.hpp"
 
 namespace infer {
 
@@ -31,6 +32,15 @@ struct ServerConfig {
     SchedulerConfig scheduler{};
     BackendKind backend = BackendKind::Epoll;
     bool sqpoll = false;  // request IORING_SETUP_SQPOLL (falls back to regular io_uring)
+    // Slowloris / idle protection. A connection that sends no bytes for
+    // idle_timeout_ms, or that has not finished sending its request headers
+    // within header_timeout_ms (even if it keeps dripping bytes), or that has
+    // not completed the whole request within request_timeout_ms, is closed
+    // with 408 Request Timeout. 0 disables the respective timer.
+    std::uint32_t idle_timeout_ms = 30000;
+    std::uint32_t header_timeout_ms = 15000;
+    std::uint32_t request_timeout_ms = 60000;
+    HttpParseLimits parse_limits{};
 };
 
 // Clean readiness-based event-loop backend abstraction (implemented by epoll).
@@ -100,6 +110,9 @@ private:
         std::unique_ptr<char[]> recv_scratch;
         std::unique_ptr<char[]> send_scratch;
         std::uint64_t generation = 0; // unique per accepted connection (fd numbers are reused)
+        std::chrono::steady_clock::time_point last_activity{};
+        std::chrono::steady_clock::time_point request_start{};
+        bool request_pending = false;  // bytes of an unfinished request are buffered
     };
 
     struct PendingWrite {
@@ -125,6 +138,8 @@ private:
     void uring_flush_writes(int fd);
     void uring_close_connection(int fd);
     void uring_teardown();
+    void check_timeouts();
+    void reject_request(int fd, int status, const char* reason, const std::string& message);
 
     void dispatch_http_request(Connection& conn,
                                const std::string& method,
