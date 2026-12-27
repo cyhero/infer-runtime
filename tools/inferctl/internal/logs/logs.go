@@ -32,11 +32,42 @@ type Summary struct {
 	P95Ms       float64   `json:"p95_ms"`
 	P99Ms       float64   `json:"p99_ms"`
 	Anomalies   []Anomaly `json:"anomalies"`
+	// OversizedLines counts lines longer than MaxLineBytes that were skipped.
+	OversizedLines int `json:"oversized_lines"`
+}
+
+// MaxLineBytes is the largest log line retained; longer lines are skipped (counted
+// in Summary.OversizedLines) instead of aborting the whole analysis.
+const MaxLineBytes = 4 * 1024 * 1024
+
+// readLine reads one '\n'-terminated line. If the line exceeds max bytes, the
+// remainder is discarded and oversized=true is returned.
+func readLine(br *bufio.Reader, max int) (line []byte, oversized bool, err error) {
+	var buf []byte
+	for {
+		chunk, e := br.ReadSlice('\n')
+		if len(buf)+len(chunk) > max+1 {
+			oversized = true
+			buf = nil
+		}
+		if !oversized {
+			buf = append(buf, chunk...)
+		}
+		if e == bufio.ErrBufferFull {
+			continue
+		}
+		if len(buf) > 0 && buf[len(buf)-1] == '\n' {
+			buf = buf[:len(buf)-1]
+		}
+		if len(buf) > 0 && buf[len(buf)-1] == '\r' {
+			buf = buf[:len(buf)-1]
+		}
+		return buf, oversized, e
+	}
 }
 
 func Analyze(r io.Reader) (*Summary, error) {
-	sc := bufio.NewScanner(r)
-	sc.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
+	br := bufio.NewReaderSize(r, 64*1024)
 
 	type rec struct {
 		line int
@@ -47,11 +78,27 @@ func Analyze(r io.Reader) (*Summary, error) {
 	sum := &Summary{}
 
 	lineNo := 0
-	for sc.Scan() {
+	for {
+		line, oversized, rerr := readLine(br, MaxLineBytes)
+		if len(line) == 0 && !oversized && rerr != nil {
+			if rerr != io.EOF {
+				return nil, rerr
+			}
+			break
+		}
 		lineNo++
 		sum.TotalLines++
-		line := sc.Bytes()
-		var e Entry
+		if oversized {
+			sum.OversizedLines++
+			if rerr != nil {
+				if rerr != io.EOF {
+					return nil, rerr
+				}
+				break
+			}
+			continue
+		}
+			var e Entry
 		if err := json.Unmarshal(line, &e); err != nil {
 			continue
 		}
@@ -65,9 +112,6 @@ func Analyze(r io.Reader) (*Summary, error) {
 		}
 		latencies = append(latencies, e.LatencyMs)
 		records = append(records, rec{line: lineNo, e: e})
-	}
-	if err := sc.Err(); err != nil {
-		return nil, err
 	}
 	if len(latencies) == 0 {
 		return sum, nil

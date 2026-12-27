@@ -34,6 +34,11 @@ func AnalyzeELF(path string, topN int) (*Report, error) {
 	if err != nil {
 		return nil, err
 	}
+	// Follow symlinks but refuse FIFOs, devices and directories: opening a FIFO
+	// with no writer would block forever.
+	if !st.Mode().IsRegular() {
+		return nil, fmt.Errorf("binsize: %s is not a regular file (%s)", path, st.Mode().Type())
+	}
 	f, err := elf.Open(path)
 	if err != nil {
 		return nil, fmt.Errorf("open ELF %s: %w", path, err)

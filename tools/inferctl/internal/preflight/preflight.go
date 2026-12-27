@@ -2,6 +2,7 @@ package preflight
 
 import (
 	"crypto/tls"
+	"io"
 	"encoding/json"
 	"fmt"
 	"html"
@@ -24,6 +25,61 @@ type Finding struct {
 
 var secretRe = regexp.MustCompile(`(?i)(api[_-]?key|secret|token|password)\s*[:=]\s*["']?[A-Za-z0-9_\-]{16,}`)
 
+// maxScanFileBytes bounds how much of a single file is read (regular files and symlink targets).
+const maxScanFileBytes = 2 * 1024 * 1024
+
+// readBounded reads a regular file but refuses non-regular targets (FIFOs, devices) and
+// caps the number of bytes read, so a symlink to a huge file cannot exhaust memory.
+func readBounded(path string) ([]byte, bool) {
+	f, err := openNonBlocking(path)
+	if err != nil {
+		return nil, false
+	}
+	defer f.Close()
+	st, err := f.Stat()
+	if err != nil || !st.Mode().IsRegular() {
+		return nil, false
+	}
+	if st.Size() > maxScanFileBytes {
+		return nil, false
+	}
+	data, err := io.ReadAll(io.LimitReader(f, maxScanFileBytes+1))
+	if err != nil || len(data) > maxScanFileBytes {
+		return nil, false
+	}
+	return data, true
+}
+
+// isRootUser reports whether a Dockerfile USER operand refers to uid 0 / root,
+// including numeric forms such as "0", "00", "0:0" and "root:root".
+func isRootUser(spec string) bool {
+	spec = strings.Trim(strings.TrimSpace(spec), `"'`)
+	user := spec
+	if i := strings.IndexAny(user, ":"); i >= 0 {
+		user = user[:i]
+	}
+	user = strings.ToLower(strings.TrimSpace(user))
+	if user == "root" {
+		return true
+	}
+	if user == "" {
+		return false
+	}
+	for _, c := range user {
+		if c != '0' {
+			return false
+		}
+	}
+	return true
+}
+
+var (
+	k8sPrivilegedRe  = regexp.MustCompile(`(?i)^-?\s*privileged\s*:\s*["']?(true|yes|on)["']?\s*(#.*)?$`)
+	k8sHostNetworkRe = regexp.MustCompile(`(?i)^-?\s*hostnetwork\s*:\s*["']?(true|yes|on)["']?\s*(#.*)?$`)
+	nginxTLSRe       = regexp.MustCompile(`(?i)\bssl_protocols\b([^;]*)`)
+	nginxLegacyTLSRe = regexp.MustCompile(`(?i)(^|\s)(tlsv1(\.0|\.1)?|sslv[23])(\s|$)`)
+)
+
 func ScanDir(root string) ([]Finding, error) {
 	var out []Finding
 	err := filepath.WalkDir(root, func(path string, d os.DirEntry, err error) error {
@@ -38,8 +94,8 @@ func ScanDir(root string) ([]Finding, error) {
 			return nil
 		}
 		name := strings.ToLower(d.Name())
-		data, rerr := os.ReadFile(path)
-		if rerr != nil || len(data) > 2*1024*1024 {
+		data, ok := readBounded(path)
+		if !ok {
 			return nil
 		}
 		text := string(data)
@@ -74,8 +130,9 @@ func checkDockerfile(path string, lines []string) []Finding {
 		if strings.HasPrefix(up, "FROM ") && strings.Contains(l, ":latest") {
 			f = append(f, Finding{"DOCK001", "MEDIUM", "docker", path, i + 1, "Unpinned :latest base image hurts reproducible inference builds"})
 		}
-		if strings.HasPrefix(up, "USER ") && !strings.Contains(strings.ToLower(l), "root") {
-			hasUser = true
+		if strings.HasPrefix(up, "USER ") || strings.HasPrefix(up, "USER\t") {
+			// The last USER directive wins in Docker; a trailing root user is not hardened.
+			hasUser = !isRootUser(l[len("USER"):])
 		}
 		if strings.HasPrefix(up, "HEALTHCHECK ") {
 			hasHealth = true
@@ -98,10 +155,10 @@ func checkK8s(path string, lines []string) []Finding {
 	hasLimits := false
 	for i, raw := range lines {
 		l := strings.TrimSpace(raw)
-		if strings.Contains(l, "privileged: true") {
+		if k8sPrivilegedRe.MatchString(l) {
 			f = append(f, Finding{"K8S001", "HIGH", "k8s", path, i + 1, "Privileged container enabled in Kubernetes manifest"})
 		}
-		if strings.Contains(l, "hostNetwork: true") {
+		if k8sHostNetworkRe.MatchString(l) {
 			f = append(f, Finding{"K8S002", "HIGH", "k8s", path, i + 1, "hostNetwork: true exposes node network namespace"})
 		}
 		if strings.HasPrefix(l, "image:") && strings.Contains(l, ":latest") {
@@ -147,7 +204,7 @@ func checkNginx(path string, lines []string) []Finding {
 	hasSSEBufferingOff := false
 	for i, raw := range lines {
 		l := strings.TrimSpace(raw)
-		if strings.Contains(l, "ssl_protocols") && (strings.Contains(l, "TLSv1 ") || strings.Contains(l, "TLSv1.1")) {
+		if m := nginxTLSRe.FindStringSubmatch(l); m != nil && nginxLegacyTLSRe.MatchString(m[1]) {
 			f = append(f, Finding{"NGX001", "HIGH", "nginx", path, i + 1, "Deprecated TLSv1.0/1.1 protocol enabled"})
 		}
 		if strings.Contains(l, "proxy_buffering off") {
