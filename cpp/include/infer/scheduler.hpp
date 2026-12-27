@@ -1,0 +1,123 @@
+#pragma once
+
+#include "infer/kv_cache.hpp"
+#include "infer/lockfree_queue.hpp"
+#include "infer/metrics.hpp"
+#include "infer/quant_kernels.hpp"
+
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <cstddef>
+#include <cstdint>
+#include <deque>
+#include <functional>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+namespace infer {
+
+struct SchedulerConfig {
+    std::size_t max_batch_size = 16;
+    std::size_t max_tokens_per_step = 256;
+    std::size_t hidden_dim = 64;   // Multiple of 32 (kQ8GroupSize)
+    std::size_t vocab_size = 128;  // Multiple of 32
+    std::size_t ingress_capacity = 1024;
+    KVCacheConfig kv_config{};
+};
+
+struct InferenceRequest {
+    std::uint64_t request_id = 0;
+    std::string prompt;
+    std::vector<std::int32_t> prompt_tokens;
+    std::size_t max_new_tokens = 16;
+    bool stream = false;
+    // Called per generated token (token_id, token_text, is_final, error_msg).
+    std::function<void(std::int32_t, const std::string&, bool, const std::string&)> on_token;
+};
+
+struct InferenceResult {
+    std::uint64_t request_id = 0;
+    std::string text;
+    std::vector<std::int32_t> output_tokens;
+    std::size_t prompt_tokens = 0;
+    std::uint64_t ttft_us = 0;
+    std::uint64_t total_latency_us = 0;
+    bool ok = false;
+    std::string error;
+};
+
+// Iteration-Level Continuous Batching Scheduler:
+//   - Lock-free MPMC request ingress
+//   - Prefill + Decode interleaving within token budget
+//   - Paged KV-Cache block reservation, prefix reuse, and preemption on pressure
+//   - Real Q8_0 quantized projection + Paged Scaled Dot-Product Attention per step
+class ContinuousScheduler {
+public:
+    explicit ContinuousScheduler(const SchedulerConfig& cfg);
+    ~ContinuousScheduler();
+
+    ContinuousScheduler(const ContinuousScheduler&) = delete;
+    ContinuousScheduler& operator=(const ContinuousScheduler&) = delete;
+
+    void start();
+    void stop();
+
+    // Non-blocking enqueue onto lock-free MPMC ingress queue.
+    bool submit(std::shared_ptr<InferenceRequest> req);
+
+    // Synchronous convenience wrapper for tests / Python bindings.
+    InferenceResult infer_sync(const std::string& prompt, std::size_t max_new_tokens = 16);
+
+    // Deterministic whitespace/byte tokenizer for self-contained inference without external models.
+    std::vector<std::int32_t> tokenize(const std::string& text) const;
+    std::string detokenize_token(std::int32_t token_id) const;
+
+    [[nodiscard]] PagedKVCache& kv_cache() noexcept { return kv_; }
+    [[nodiscard]] const PagedKVCache& kv_cache() const noexcept { return kv_; }
+    [[nodiscard]] MetricsRegistry& metrics() noexcept { return metrics_; }
+    [[nodiscard]] const MetricsRegistry& metrics() const noexcept { return metrics_; }
+    [[nodiscard]] std::size_t active_sequences() const noexcept {
+        return active_sequences_.load(std::memory_order_relaxed);
+    }
+
+private:
+    struct ActiveSeq {
+        std::shared_ptr<InferenceRequest> req;
+        std::chrono::steady_clock::time_point arrival_time;
+        std::chrono::steady_clock::time_point first_token_time;
+        std::chrono::steady_clock::time_point last_token_time;
+        bool prefilled = false;
+        std::size_t generated = 0;
+        std::int32_t last_token = 0;
+        bool kv_allocated = false;
+    };
+
+    void run_loop();
+    void execute_step(std::vector<ActiveSeq>& running, std::deque<ActiveSeq>& waiting);
+    std::int32_t compute_next_token(std::uint64_t seq_id,
+                                    std::int32_t input_token,
+                                    std::size_t token_pos);
+
+    SchedulerConfig cfg_;
+    PagedKVCache kv_;
+    MetricsRegistry metrics_;
+    MPMCQueue<std::shared_ptr<InferenceRequest>> ingress_;
+
+    // Quantized Q8_0 model weights (deterministic synthetic projection & LM head).
+    std::vector<BlockQ8_0> w_qkv_q8_;    // [3 * hidden_dim, hidden_dim]
+    std::vector<BlockQ8_0> w_lm_q8_;     // [vocab_size, hidden_dim]
+    std::vector<float> token_embed_;     // [vocab_size, hidden_dim]
+
+    std::atomic<bool> running_{false};
+    std::atomic<std::uint64_t> next_req_id_{1};
+    std::atomic<std::size_t> active_sequences_{0};
+    std::mutex wake_mu_;
+    std::condition_variable wake_cv_;
+    std::thread worker_;
+};
+
+}  // namespace infer

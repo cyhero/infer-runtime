@@ -1,0 +1,68 @@
+#include "infer/server.hpp"
+
+#include <csignal>
+#include <cstdlib>
+#include <iostream>
+#include <string>
+
+namespace {
+infer::InferenceServer* g_server = nullptr;
+void handle_signal(int) {
+    if (g_server != nullptr) {
+        g_server->stop();
+    }
+}
+}  // namespace
+
+int main(int argc, char** argv) {
+    infer::ServerConfig cfg;
+    for (int i = 1; i < argc; ++i) {
+        const std::string arg = argv[i];
+        auto next_val = [&](const char* name) -> std::string {
+            if (i + 1 >= argc) {
+                std::cerr << "Missing value for " << name << "\n";
+                std::exit(2);
+            }
+            return argv[++i];
+        };
+        if (arg == "--host") {
+            cfg.host = next_val("--host");
+        } else if (arg == "--port") {
+            cfg.port = static_cast<std::uint16_t>(std::atoi(next_val("--port").c_str()));
+        } else if (arg == "--kv-blocks") {
+            cfg.scheduler.kv_config.num_blocks = std::strtoull(next_val("--kv-blocks").c_str(), nullptr, 10);
+        } else if (arg == "--block-size") {
+            cfg.scheduler.kv_config.block_size_tokens = std::strtoull(next_val("--block-size").c_str(), nullptr, 10);
+        } else if (arg == "--hidden-dim") {
+            cfg.scheduler.hidden_dim = std::strtoull(next_val("--hidden-dim").c_str(), nullptr, 10);
+        } else if (arg == "--max-batch") {
+            cfg.scheduler.max_batch_size = std::strtoull(next_val("--max-batch").c_str(), nullptr, 10);
+        } else if (arg == "--log-json") {
+            cfg.log_json = true;
+        } else if (arg == "--help" || arg == "-h") {
+            std::cout << "infer_server — High-performance C++20 AI Inference Serving Engine\n"
+                      << "Usage: infer_server [--host 127.0.0.1] [--port 8080] [--kv-blocks 512]\n"
+                      << "                    [--block-size 16] [--hidden-dim 64] [--max-batch 16] [--log-json]\n";
+            return 0;
+        }
+    }
+
+    infer::InferenceServer server(cfg);
+    if (!server.start()) {
+        std::cerr << "Failed to start infer_server on " << cfg.host << ":" << cfg.port << "\n";
+        return 1;
+    }
+
+    g_server = &server;
+    std::signal(SIGINT, handle_signal);
+    std::signal(SIGTERM, handle_signal);
+
+    std::cout << "[infer_server] listening on http://" << cfg.host << ":" << server.bound_port()
+              << " backend=" << server.backend_name()
+              << " simd=" << infer::active_simd_isa()
+              << " kv_blocks=" << cfg.scheduler.kv_config.num_blocks << std::endl;
+
+    server.serve_forever();
+    g_server = nullptr;
+    return 0;
+}

@@ -1,0 +1,32 @@
+# Reference GitHub Actions CI workflow (copy to .github/workflows/ci.yml)
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  cpp-linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build dependencies
+        run: sudo apt-get update && sudo apt-get install -y cmake g++ python3-dev pybind11-dev
+      - name: Build & Test (Release)
+        run: make test && make bench && make python
+      - name: Build & Test (ASan + UBSan)
+        run: make asan
+      - name: Build & Test (TSan)
+        run: make tsan
+
+  inferctl-go:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.23'
+      - name: Vet & Test (-race)
+        working-directory: tools/inferctl
+        run: go vet ./... && go test -race -v ./...

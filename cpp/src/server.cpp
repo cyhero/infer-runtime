@@ -1,0 +1,681 @@
+#include "infer/server.hpp"
+
+#include <arpa/inet.h>
+#include <cerrno>
+#include <cstring>
+#include <fcntl.h>
+#include <iostream>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <sstream>
+#include <sys/socket.h>
+#include <unistd.h>
+
+#if defined(__linux__)
+#include <sys/epoll.h>
+#include <sys/eventfd.h>
+#endif
+
+namespace infer {
+
+namespace {
+
+bool set_nonblocking(int fd) {
+    const int flags = ::fcntl(fd, F_GETFL, 0);
+    if (flags < 0) {
+        return false;
+    }
+    return ::fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0;
+}
+
+std::string json_escape(const std::string& s) {
+    std::string out;
+    out.reserve(s.size() + 8);
+    for (char c : s) {
+        switch (c) {
+            case '"': out += "\\\""; break;
+            case '\\': out += "\\\\"; break;
+            case '\n': out += "\\n"; break;
+            case '\r': out += "\\r"; break;
+            case '\t': out += "\\t"; break;
+            default: out.push_back(c); break;
+        }
+    }
+    return out;
+}
+
+std::string extract_json_string(const std::string& body, const std::string& key) {
+    const std::string needle = "\"" + key + "\"";
+    auto pos = body.find(needle);
+    if (pos == std::string::npos) {
+        return "";
+    }
+    pos = body.find(':', pos + needle.size());
+    if (pos == std::string::npos) {
+        return "";
+    }
+    pos = body.find('"', pos + 1);
+    if (pos == std::string::npos) {
+        return "";
+    }
+    std::string val;
+    for (std::size_t i = pos + 1; i < body.size(); ++i) {
+        if (body[i] == '\\' && i + 1 < body.size()) {
+            val.push_back(body[++i]);
+        } else if (body[i] == '"') {
+            break;
+        } else {
+            val.push_back(body[i]);
+        }
+    }
+    return val;
+}
+
+std::size_t extract_json_uint(const std::string& body,
+                              const std::string& key,
+                              std::size_t default_val) {
+    const std::string needle = "\"" + key + "\"";
+    auto pos = body.find(needle);
+    if (pos == std::string::npos) {
+        return default_val;
+    }
+    pos = body.find(':', pos + needle.size());
+    if (pos == std::string::npos) {
+        return default_val;
+    }
+    ++pos;
+    while (pos < body.size() && (body[pos] == ' ' || body[pos] == '\t')) {
+        ++pos;
+    }
+    std::size_t val = 0;
+    bool found = false;
+    while (pos < body.size() && body[pos] >= '0' && body[pos] <= '9') {
+        val = val * 10 + static_cast<std::size_t>(body[pos] - '0');
+        found = true;
+        ++pos;
+    }
+    return found ? val : default_val;
+}
+
+bool extract_json_bool(const std::string& body, const std::string& key, bool default_val) {
+    const std::string needle = "\"" + key + "\"";
+    auto pos = body.find(needle);
+    if (pos == std::string::npos) {
+        return default_val;
+    }
+    pos = body.find(':', pos + needle.size());
+    if (pos == std::string::npos) {
+        return default_val;
+    }
+    ++pos;
+    while (pos < body.size() && (body[pos] == ' ' || body[pos] == '\t')) {
+        ++pos;
+    }
+    if (body.compare(pos, 4, "true") == 0) {
+        return true;
+    }
+    if (body.compare(pos, 5, "false") == 0) {
+        return false;
+    }
+    return default_val;
+}
+
+#if defined(__linux__)
+class EpollBackend final : public EventLoopBackend {
+public:
+    EpollBackend() : epfd_(::epoll_create1(EPOLL_CLOEXEC)) {}
+    ~EpollBackend() override {
+        if (epfd_ >= 0) {
+            ::close(epfd_);
+        }
+    }
+
+    const char* name() const noexcept override { return "epoll"; }
+
+    bool add_fd(int fd, std::uint32_t events) override {
+        epoll_event ev{};
+        ev.data.fd = fd;
+        ev.events = events;
+        return ::epoll_ctl(epfd_, EPOLL_CTL_ADD, fd, &ev) == 0;
+    }
+
+    bool mod_fd(int fd, std::uint32_t events) override {
+        epoll_event ev{};
+        ev.data.fd = fd;
+        ev.events = events;
+        return ::epoll_ctl(epfd_, EPOLL_CTL_MOD, fd, &ev) == 0;
+    }
+
+    bool del_fd(int fd) override {
+        return ::epoll_ctl(epfd_, EPOLL_CTL_DEL, fd, nullptr) == 0;
+    }
+
+    int wait(std::vector<Event>& out, int timeout_ms) override {
+        epoll_event raw[128];
+        const int n = ::epoll_wait(epfd_, raw, 128, timeout_ms);
+        out.clear();
+        if (n <= 0) {
+            return n;
+        }
+        out.reserve(static_cast<std::size_t>(n));
+        for (int i = 0; i < n; ++i) {
+            Event e;
+            e.fd = raw[i].data.fd;
+            e.readable = (raw[i].events & EPOLLIN) != 0;
+            e.writable = (raw[i].events & EPOLLOUT) != 0;
+            e.error = (raw[i].events & (EPOLLERR | EPOLLHUP)) != 0;
+            out.push_back(e);
+        }
+        return n;
+    }
+
+    [[nodiscard]] bool valid() const noexcept { return epfd_ >= 0; }
+
+private:
+    int epfd_ = -1;
+};
+#endif
+
+}  // namespace
+
+InferenceServer::InferenceServer(const ServerConfig& cfg)
+    : cfg_(cfg), scheduler_(cfg.scheduler) {}
+
+InferenceServer::~InferenceServer() {
+    stop();
+    if (listen_fd_ >= 0) {
+        ::close(listen_fd_);
+        listen_fd_ = -1;
+    }
+    if (wakeup_fd_ >= 0) {
+        ::close(wakeup_fd_);
+        wakeup_fd_ = -1;
+    }
+}
+
+bool InferenceServer::start() {
+#if !defined(__linux__)
+    return false;
+#else
+    auto ep = std::make_unique<EpollBackend>();
+    if (!ep->valid()) {
+        return false;
+    }
+    backend_ = std::move(ep);
+
+    listen_fd_ = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (listen_fd_ < 0) {
+        return false;
+    }
+
+    int opt = 1;
+    ::setsockopt(listen_fd_, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+    ::setsockopt(listen_fd_, SOL_SOCKET, SO_REUSEPORT, &opt, sizeof(opt));
+    if (!set_nonblocking(listen_fd_)) {
+        return false;
+    }
+
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(cfg_.port);
+    if (::inet_pton(AF_INET, cfg_.host.c_str(), &addr.sin_addr) != 1) {
+        addr.sin_addr.s_addr = INADDR_ANY;
+    }
+
+    if (::bind(listen_fd_, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) < 0) {
+        return false;
+    }
+    if (::listen(listen_fd_, 1024) < 0) {
+        return false;
+    }
+
+    sockaddr_in actual{};
+    socklen_t len = sizeof(actual);
+    if (::getsockname(listen_fd_, reinterpret_cast<sockaddr*>(&actual), &len) == 0) {
+        bound_port_ = ntohs(actual.sin_port);
+    }
+
+    wakeup_fd_ = ::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    if (wakeup_fd_ < 0) {
+        return false;
+    }
+
+    if (!backend_->add_fd(listen_fd_, EPOLLIN) || !backend_->add_fd(wakeup_fd_, EPOLLIN)) {
+        return false;
+    }
+
+    start_time_ = std::chrono::steady_clock::now();
+    scheduler_.start();
+    running_.store(true, std::memory_order_release);
+    return true;
+#endif
+}
+
+void InferenceServer::stop() {
+    running_.store(false, std::memory_order_release);
+    wakeup_loop();
+    scheduler_.stop();
+}
+
+void InferenceServer::wakeup_loop() {
+#if defined(__linux__)
+    if (wakeup_fd_ >= 0) {
+        const std::uint64_t one = 1;
+        const auto ignored = ::write(wakeup_fd_, &one, sizeof(one));
+        (void)ignored;
+    }
+#endif
+}
+
+void InferenceServer::serve_forever() {
+#if defined(__linux__)
+    std::vector<EventLoopBackend::Event> events;
+    while (running_.load(std::memory_order_acquire)) {
+        const int n = backend_->wait(events, 50);
+        if (n < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            break;
+        }
+        for (const auto& ev : events) {
+            if (ev.fd == listen_fd_) {
+                accept_connections();
+            } else if (ev.fd == wakeup_fd_) {
+                std::uint64_t cnt = 0;
+                while (::read(wakeup_fd_, &cnt, sizeof(cnt)) > 0) {
+                }
+                drain_pending_writes();
+            } else {
+                if (ev.readable) {
+                    handle_read(ev.fd);
+                }
+                if (conns_.find(ev.fd) != conns_.end() && ev.writable) {
+                    handle_write(ev.fd);
+                }
+                if (conns_.find(ev.fd) != conns_.end() && ev.error) {
+                    close_connection(ev.fd);
+                }
+            }
+        }
+        drain_pending_writes();
+    }
+    std::vector<int> fds;
+    fds.reserve(conns_.size());
+    for (const auto& kv : conns_) {
+        fds.push_back(kv.first);
+    }
+    for (int fd : fds) {
+        close_connection(fd);
+    }
+#endif
+}
+
+void InferenceServer::accept_connections() {
+#if defined(__linux__)
+    for (;;) {
+        sockaddr_in cli{};
+        socklen_t len = sizeof(cli);
+        const int cfd = ::accept4(listen_fd_, reinterpret_cast<sockaddr*>(&cli), &len,
+                                  SOCK_NONBLOCK | SOCK_CLOEXEC);
+        if (cfd < 0) {
+            if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                break;
+            }
+            break;
+        }
+        if (conns_.size() >= cfg_.max_connections) {
+            ::close(cfd);
+            continue;
+        }
+        int one = 1;
+        ::setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+        Connection c;
+        c.fd = cfd;
+        conns_.emplace(cfd, std::move(c));
+        backend_->add_fd(cfd, EPOLLIN);
+    }
+#endif
+}
+
+void InferenceServer::close_connection(int fd) {
+    auto it = conns_.find(fd);
+    if (it == conns_.end()) {
+        return;
+    }
+    backend_->del_fd(fd);
+    ::close(fd);
+    conns_.erase(it);
+}
+
+void InferenceServer::enqueue_write(int fd, std::string data, bool finish_request, bool close_after) {
+    {
+        std::lock_guard<std::mutex> lock(pending_mu_);
+        pending_writes_.push_back(PendingWrite{fd, std::move(data), finish_request, close_after});
+    }
+    wakeup_loop();
+}
+
+void InferenceServer::drain_pending_writes() {
+#if defined(__linux__)
+    std::vector<PendingWrite> batch;
+    {
+        std::lock_guard<std::mutex> lock(pending_mu_);
+        if (pending_writes_.empty()) {
+            return;
+        }
+        batch.swap(pending_writes_);
+    }
+    for (auto& pw : batch) {
+        auto it = conns_.find(pw.fd);
+        if (it == conns_.end()) {
+            continue;
+        }
+        auto& conn = it->second;
+        conn.write_buf += pw.payload;
+        if (pw.finish_request) {
+            conn.in_flight = false;
+            conn.sse_started = false;
+        }
+        if (pw.close_after) {
+            conn.close_after_write = true;
+        }
+        handle_write(pw.fd);
+    }
+#endif
+}
+
+void InferenceServer::handle_write(int fd) {
+#if defined(__linux__)
+    auto it = conns_.find(fd);
+    if (it == conns_.end()) {
+        return;
+    }
+    auto& conn = it->second;
+    while (conn.write_offset < conn.write_buf.size()) {
+        const ssize_t n = ::send(fd,
+                                 conn.write_buf.data() + conn.write_offset,
+                                 conn.write_buf.size() - conn.write_offset,
+                                 MSG_NOSIGNAL);
+        if (n > 0) {
+            conn.write_offset += static_cast<std::size_t>(n);
+        } else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            backend_->mod_fd(fd, EPOLLIN | EPOLLOUT);
+            return;
+        } else {
+            close_connection(fd);
+            return;
+        }
+    }
+    conn.write_buf.clear();
+    conn.write_offset = 0;
+    if (conn.close_after_write && !conn.in_flight) {
+        close_connection(fd);
+        return;
+    }
+    backend_->mod_fd(fd, EPOLLIN);
+#endif
+}
+
+std::string InferenceServer::build_http_response(int status,
+                                                 const char* reason,
+                                                 const char* content_type,
+                                                 const std::string& body,
+                                                 bool keep_alive) {
+    std::ostringstream oss;
+    oss << "HTTP/1.1 " << status << " " << reason << "\r\n"
+        << "Content-Type: " << content_type << "\r\n"
+        << "Content-Length: " << body.size() << "\r\n"
+        << "Connection: " << (keep_alive ? "keep-alive" : "close") << "\r\n"
+        << "X-Infer-Engine: infer-runtime/0.1.0\r\n\r\n"
+        << body;
+    return oss.str();
+}
+
+void InferenceServer::handle_read(int fd) {
+    auto it = conns_.find(fd);
+    if (it == conns_.end()) {
+        return;
+    }
+    auto& conn = it->second;
+
+    char buf[4096];
+    for (;;) {
+        const ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
+        if (n > 0) {
+            conn.read_buf.append(buf, static_cast<std::size_t>(n));
+            if (conn.read_buf.size() > 1024 * 1024) {
+                conn.write_buf += build_http_response(
+                    413, "Payload Too Large", "application/json",
+                    "{\"error\":\"request exceeds 1MiB limit\"}", false);
+                conn.close_after_write = true;
+                handle_write(fd);
+                return;
+            }
+        } else if (n == 0) {
+            close_connection(fd);
+            return;
+        } else {
+            if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                break;
+            }
+            close_connection(fd);
+            return;
+        }
+    }
+
+    if (conn.in_flight) {
+        return;
+    }
+
+    while (!conn.in_flight) {
+        const auto hdr_end = conn.read_buf.find("\r\n\r\n");
+        if (hdr_end == std::string::npos) {
+            return;
+        }
+        const std::string header_block = conn.read_buf.substr(0, hdr_end);
+        const auto first_crlf = header_block.find("\r\n");
+        const std::string req_line =
+            (first_crlf == std::string::npos) ? header_block : header_block.substr(0, first_crlf);
+
+        std::istringstream rl(req_line);
+        std::string method, target, version;
+        rl >> method >> target >> version;
+
+        std::size_t content_length = 0;
+        bool keep_alive = (version != "HTTP/1.0");
+        std::istringstream hs(header_block.substr(
+            first_crlf == std::string::npos ? header_block.size() : first_crlf + 2));
+        std::string line;
+        while (std::getline(hs, line)) {
+            if (!line.empty() && line.back() == '\r') {
+                line.pop_back();
+            }
+            const auto colon = line.find(':');
+            if (colon == std::string::npos) {
+                continue;
+            }
+            std::string k = line.substr(0, colon);
+            std::string v = line.substr(colon + 1);
+            while (!v.empty() && (v.front() == ' ' || v.front() == '\t')) {
+                v.erase(v.begin());
+            }
+            for (char& ch : k) {
+                if (ch >= 'A' && ch <= 'Z') {
+                    ch = static_cast<char>(ch - 'A' + 'a');
+                }
+            }
+            if (k == "content-length") {
+                content_length = static_cast<std::size_t>(std::strtoull(v.c_str(), nullptr, 10));
+            } else if (k == "connection") {
+                if (v.find("close") != std::string::npos || v.find("Close") != std::string::npos) {
+                    keep_alive = false;
+                }
+            }
+        }
+
+        const std::size_t total_needed = hdr_end + 4 + content_length;
+        if (conn.read_buf.size() < total_needed) {
+            return;
+        }
+        const std::string body = conn.read_buf.substr(hdr_end + 4, content_length);
+        conn.read_buf.erase(0, total_needed);
+        conn.keep_alive = keep_alive;
+
+        dispatch_http_request(conn, method, target, header_block, body);
+        if (conns_.find(fd) == conns_.end()) {
+            return;
+        }
+    }
+}
+
+void InferenceServer::dispatch_http_request(Connection& conn,
+                                            const std::string& method,
+                                            const std::string& target,
+                                            const std::string& headers,
+                                            const std::string& body) {
+    if (method == "GET" && target == "/healthz") {
+        const auto kv_s = scheduler_.kv_cache().stats();
+        const auto up_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                               std::chrono::steady_clock::now() - start_time_)
+                               .count();
+        std::ostringstream oss;
+        oss << "{\"status\":\"ok\",\"backend\":\"" << backend_name()
+            << "\",\"simd\":\"" << active_simd_isa()
+            << "\",\"uptime_ms\":" << up_ms
+            << ",\"active_sequences\":" << scheduler_.active_sequences()
+            << ",\"kv_blocks_used\":" << kv_s.active_blocks
+            << ",\"kv_blocks_total\":" << kv_s.total_blocks << "}";
+        conn.write_buf += build_http_response(200, "OK", "application/json", oss.str(), conn.keep_alive);
+        conn.close_after_write = !conn.keep_alive;
+        handle_write(conn.fd);
+        return;
+    }
+
+    if (method == "GET" && target.rfind("/v1/metrics", 0) == 0) {
+        const auto kv_s = scheduler_.kv_cache().stats();
+        const bool want_json =
+            (target.find("format=json") != std::string::npos) ||
+            (headers.find("application/json") != std::string::npos);
+        if (want_json) {
+            const std::string payload = scheduler_.metrics().to_json(
+                kv_s.active_blocks, kv_s.total_blocks, kv_s.prefix_hit_blocks,
+                kv_s.prefix_miss_blocks, kv_s.cow_copies, scheduler_.active_sequences());
+            conn.write_buf += build_http_response(200, "OK", "application/json", payload, conn.keep_alive);
+        } else {
+            const std::string payload = scheduler_.metrics().to_prometheus(
+                kv_s.active_blocks, kv_s.total_blocks, kv_s.prefix_hit_blocks,
+                kv_s.prefix_miss_blocks, kv_s.cow_copies, scheduler_.active_sequences());
+            conn.write_buf += build_http_response(
+                200, "OK", "text/plain; version=0.0.4", payload, conn.keep_alive);
+        }
+        conn.close_after_write = !conn.keep_alive;
+        handle_write(conn.fd);
+        return;
+    }
+
+    if (method == "POST" && target == "/v1/completions") {
+        const std::string prompt = extract_json_string(body, "prompt");
+        const std::size_t max_tokens =
+            std::clamp<std::size_t>(extract_json_uint(body, "max_tokens", 8), 1, 128);
+        const bool stream = extract_json_bool(body, "stream", false);
+
+        auto req = std::make_shared<InferenceRequest>();
+        req->prompt = prompt.empty() ? "infer runtime" : prompt;
+        req->max_new_tokens = max_tokens;
+        req->stream = stream;
+
+        const int fd = conn.fd;
+        const bool keep_alive = conn.keep_alive;
+        conn.in_flight = true;
+
+        if (stream) {
+            std::string sse_hdr =
+                "HTTP/1.1 200 OK\r\n"
+                "Content-Type: text/event-stream\r\n"
+                "Cache-Control: no-cache\r\n"
+                "Connection: close\r\n\r\n";
+            conn.write_buf += sse_hdr;
+            conn.sse_started = true;
+            handle_write(fd);
+
+            req->on_token = [this, fd](std::int32_t tok,
+                                       const std::string& text,
+                                       bool is_final,
+                                       const std::string& err) {
+                if (!err.empty()) {
+                    enqueue_write(fd,
+                                  "data: {\"error\":\"" + json_escape(err) + "\"}\n\ndata: [DONE]\n\n",
+                                  true, true);
+                    return;
+                }
+                std::ostringstream ev;
+                ev << "data: {\"token_id\":" << tok << ",\"text\":\"" << json_escape(text)
+                   << "\",\"finished\":" << (is_final ? "true" : "false") << "}\n\n";
+                if (is_final) {
+                    ev << "data: [DONE]\n\n";
+                }
+                enqueue_write(fd, ev.str(), is_final, is_final);
+            };
+        } else {
+            auto text_acc = std::make_shared<std::string>();
+            auto tok_cnt = std::make_shared<std::size_t>(0);
+            const auto req_start = std::chrono::steady_clock::now();
+            const std::size_t prompt_toks = scheduler_.tokenize(req->prompt).size();
+
+            req->on_token = [this, fd, keep_alive, text_acc, tok_cnt, req_start, prompt_toks](
+                                std::int32_t /*tok*/,
+                                const std::string& text,
+                                bool is_final,
+                                const std::string& err) {
+                if (!err.empty()) {
+                    const std::string resp = build_http_response(
+                        503, "Service Unavailable", "application/json",
+                        "{\"error\":\"" + json_escape(err) + "\"}", keep_alive);
+                    enqueue_write(fd, resp, true, !keep_alive);
+                    return;
+                }
+                if (!text_acc->empty()) {
+                    text_acc->push_back(' ');
+                }
+                *text_acc += text;
+                ++(*tok_cnt);
+                if (is_final) {
+                    const auto lat_us = std::chrono::duration_cast<std::chrono::microseconds>(
+                                            std::chrono::steady_clock::now() - req_start)
+                                            .count();
+                    std::ostringstream j;
+                    j << "{\"object\":\"text_completion\",\"text\":\"" << json_escape(*text_acc)
+                      << "\",\"usage\":{\"prompt_tokens\":" << prompt_toks
+                      << ",\"completion_tokens\":" << *tok_cnt
+                      << "},\"latency_us\":" << lat_us << "}";
+                    if (cfg_.log_json) {
+                        std::cerr << "{\"ts_us\":" << lat_us << ",\"path\":\"/v1/completions\","
+                                  << "\"status\":200,\"latency_ms\":" << (static_cast<double>(lat_us) / 1000.0)
+                                  << ",\"tokens\":" << *tok_cnt << "}\n";
+                    }
+                    const std::string resp =
+                        build_http_response(200, "OK", "application/json", j.str(), keep_alive);
+                    enqueue_write(fd, resp, true, !keep_alive);
+                }
+            };
+        }
+
+        if (!scheduler_.submit(req)) {
+            conn.in_flight = false;
+            conn.write_buf += build_http_response(
+                429, "Too Many Requests", "application/json",
+                "{\"error\":\"scheduler ingress queue full\"}", keep_alive);
+            conn.close_after_write = !keep_alive;
+            handle_write(fd);
+        }
+        return;
+    }
+
+    conn.write_buf += build_http_response(
+        404, "Not Found", "application/json", "{\"error\":\"not found\"}", conn.keep_alive);
+    conn.close_after_write = !conn.keep_alive;
+    handle_write(conn.fd);
+}
+
+}  // namespace infer

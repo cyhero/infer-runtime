@@ -1,0 +1,14 @@
+build-release/
+build-asan/
+build-tsan/
+build/
+bin/
+dist/
+*.so
+*.dylib
+*.o
+*.a
+*.html
+*.sarif
+__pycache__/
+.DS_Store

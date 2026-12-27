@@ -1,0 +1,374 @@
+#include "infer/scheduler.hpp"
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <future>
+
+namespace infer {
+
+namespace {
+
+constexpr std::array<const char*, 32> kVocabWords = {
+    "infer", "cache", "paged", "block", "token", "batch", "async", "epoll",
+    "uring", "simd", "avx2", "quant", "scale", "graph", "kernel", "memory",
+    "arena", "lock", "free", "queue", "shard", "metric", "trace", "flame",
+    "numa", "align", "stream", "prefill", "decode", "engine", "system", "fast"};
+
+}  // namespace
+
+ContinuousScheduler::ContinuousScheduler(const SchedulerConfig& cfg)
+    : cfg_(cfg),
+      kv_(cfg.kv_config),
+      ingress_(cfg.ingress_capacity) {
+    const std::size_t d = cfg_.hidden_dim;
+    const std::size_t v = cfg_.vocab_size;
+
+    token_embed_.resize(v * d);
+    for (std::size_t tok = 0; tok < v; ++tok) {
+        for (std::size_t j = 0; j < d; ++j) {
+            const float angle = static_cast<float>((tok + 1) * (j + 3)) * 0.03125f;
+            token_embed_[tok * d + j] = std::sin(angle) * 0.5f;
+        }
+    }
+
+    std::vector<float> w_qkv_fp32(3 * d * d);
+    for (std::size_t r = 0; r < 3 * d; ++r) {
+        for (std::size_t c = 0; c < d; ++c) {
+            const float angle = static_cast<float>((r + 7) * (c + 11)) * 0.0173f;
+            w_qkv_fp32[r * d + c] = std::cos(angle) * (1.0f / std::sqrt(static_cast<float>(d)));
+        }
+    }
+    w_qkv_q8_.resize((3 * d * d) / kQ8GroupSize);
+    quantize_q8_0(w_qkv_fp32.data(), w_qkv_q8_.data(), w_qkv_fp32.size());
+
+    std::vector<float> w_lm_fp32(v * d);
+    for (std::size_t r = 0; r < v; ++r) {
+        for (std::size_t c = 0; c < d; ++c) {
+            const float angle = static_cast<float>((r + 5) * (c + 13)) * 0.0191f;
+            w_lm_fp32[r * d + c] = std::sin(angle) * (1.0f / std::sqrt(static_cast<float>(d)));
+        }
+    }
+    w_lm_q8_.resize((v * d) / kQ8GroupSize);
+    quantize_q8_0(w_lm_fp32.data(), w_lm_q8_.data(), w_lm_fp32.size());
+}
+
+ContinuousScheduler::~ContinuousScheduler() {
+    stop();
+}
+
+void ContinuousScheduler::start() {
+    bool expected = false;
+    if (!running_.compare_exchange_strong(expected, true)) {
+        return;
+    }
+    worker_ = std::thread(&ContinuousScheduler::run_loop, this);
+}
+
+void ContinuousScheduler::stop() {
+    bool expected = true;
+    if (!running_.compare_exchange_strong(expected, false)) {
+        return;
+    }
+    wake_cv_.notify_all();
+    if (worker_.joinable()) {
+        worker_.join();
+    }
+}
+
+std::vector<std::int32_t> ContinuousScheduler::tokenize(const std::string& text) const {
+    std::vector<std::int32_t> tokens;
+    if (text.empty()) {
+        tokens.push_back(1);
+        return tokens;
+    }
+    std::size_t i = 0;
+    while (i < text.size()) {
+        while (i < text.size() && text[i] == ' ') {
+            ++i;
+        }
+        if (i >= text.size()) {
+            break;
+        }
+        std::uint32_t h = 2166136261U;
+        while (i < text.size() && text[i] != ' ') {
+            h ^= static_cast<std::uint8_t>(text[i]);
+            h *= 16777619U;
+            ++i;
+        }
+        tokens.push_back(static_cast<std::int32_t>(h % cfg_.vocab_size));
+    }
+    if (tokens.empty()) {
+        tokens.push_back(1);
+    }
+    return tokens;
+}
+
+std::string ContinuousScheduler::detokenize_token(std::int32_t token_id) const {
+    const auto idx = static_cast<std::size_t>(token_id >= 0 ? token_id : -token_id);
+    return std::string(kVocabWords[idx % kVocabWords.size()]);
+}
+
+bool ContinuousScheduler::submit(std::shared_ptr<InferenceRequest> req) {
+    if (!req) {
+        return false;
+    }
+    if (req->request_id == 0) {
+        req->request_id = next_req_id_.fetch_add(1, std::memory_order_relaxed);
+    }
+    if (req->prompt_tokens.empty()) {
+        req->prompt_tokens = tokenize(req->prompt);
+    }
+    if (req->max_new_tokens == 0) {
+        req->max_new_tokens = 1;
+    }
+    metrics_.requests_total.add(1);
+    if (!ingress_.try_push(std::move(req))) {
+        metrics_.requests_failed.add(1);
+        return false;
+    }
+    wake_cv_.notify_one();
+    return true;
+}
+
+InferenceResult ContinuousScheduler::infer_sync(const std::string& prompt,
+                                                std::size_t max_new_tokens) {
+    auto req = std::make_shared<InferenceRequest>();
+    req->prompt = prompt;
+    req->prompt_tokens = tokenize(prompt);
+    req->max_new_tokens = max_new_tokens;
+    req->stream = false;
+
+    const auto start = std::chrono::steady_clock::now();
+    std::promise<InferenceResult> prom;
+    auto fut = prom.get_future();
+
+    req->request_id = next_req_id_.fetch_add(1, std::memory_order_relaxed);
+    auto accum = std::make_shared<InferenceResult>();
+    accum->request_id = req->request_id;
+    accum->prompt_tokens = req->prompt_tokens.size();
+    bool first_seen = false;
+
+    req->on_token = [accum, start, first_seen, &prom](std::int32_t tok,
+                                                      const std::string& text,
+                                                      bool is_final,
+                                                      const std::string& err) mutable {
+        const auto now = std::chrono::steady_clock::now();
+        if (!err.empty()) {
+            accum->ok = false;
+            accum->error = err;
+            accum->total_latency_us = static_cast<std::uint64_t>(
+                std::chrono::duration_cast<std::chrono::microseconds>(now - start).count());
+            prom.set_value(*accum);
+            return;
+        }
+        if (!first_seen) {
+            first_seen = true;
+            accum->ttft_us = static_cast<std::uint64_t>(
+                std::chrono::duration_cast<std::chrono::microseconds>(now - start).count());
+        }
+        accum->output_tokens.push_back(tok);
+        if (!accum->text.empty()) {
+            accum->text.push_back(' ');
+        }
+        accum->text += text;
+        if (is_final) {
+            accum->ok = true;
+            accum->total_latency_us = static_cast<std::uint64_t>(
+                std::chrono::duration_cast<std::chrono::microseconds>(now - start).count());
+            prom.set_value(*accum);
+        }
+    };
+
+    if (!submit(req)) {
+        InferenceResult res;
+        res.ok = false;
+        res.error = "ingress queue full";
+        return res;
+    }
+    return fut.get();
+}
+
+std::int32_t ContinuousScheduler::compute_next_token(std::uint64_t seq_id,
+                                                     std::int32_t input_token,
+                                                     std::size_t token_pos) {
+    const std::size_t d = cfg_.hidden_dim;
+    const std::size_t v = cfg_.vocab_size;
+    const auto tok_idx = static_cast<std::size_t>(input_token >= 0 ? input_token : 0) % v;
+
+    std::vector<float> x(d);
+    const float* emb = token_embed_.data() + tok_idx * d;
+    const float pos_scale = 1.0f + 0.01f * static_cast<float>(token_pos % 64);
+    for (std::size_t i = 0; i < d; ++i) {
+        x[i] = emb[i] * pos_scale;
+    }
+
+    std::vector<float> qkv(3 * d);
+    gemm_q8_0(x.data(), w_qkv_q8_.data(), qkv.data(), 1, 3 * d, d);
+
+    const float* q = qkv.data();
+    const float* k = qkv.data() + d;
+    const float* val = qkv.data() + 2 * d;
+
+    const std::size_t head_dim = kv_.config().head_dim;
+    std::vector<float> attn_out(d, 0.0f);
+    if (head_dim <= d) {
+        kv_.write_kv(seq_id, token_pos, 0, 0, k, val);
+        paged_attention_f32(q, kv_, seq_id, 0, 0, attn_out.data());
+    }
+
+    for (std::size_t i = 0; i < d; ++i) {
+        attn_out[i] += x[i];
+    }
+
+    std::vector<float> logits(v);
+    gemm_q8_0(attn_out.data(), w_lm_q8_.data(), logits.data(), 1, v, d);
+
+    std::size_t best_id = 0;
+    float best_val = logits[0];
+    for (std::size_t i = 1; i < v; ++i) {
+        const float score = logits[i] + 0.001f * static_cast<float>((i + token_pos) % 7);
+        if (score > best_val) {
+            best_val = score;
+            best_id = i;
+        }
+    }
+    return static_cast<std::int32_t>(best_id);
+}
+
+void ContinuousScheduler::execute_step(std::vector<ActiveSeq>& running,
+                                       std::deque<ActiveSeq>& waiting) {
+    std::shared_ptr<InferenceRequest> incoming;
+    while (ingress_.try_pop(incoming)) {
+        ActiveSeq seq;
+        seq.req = std::move(incoming);
+        seq.arrival_time = std::chrono::steady_clock::now();
+        waiting.push_back(std::move(seq));
+    }
+
+    while (!waiting.empty() && running.size() < cfg_.max_batch_size) {
+        auto& next = waiting.front();
+        if (!kv_.allocate_sequence(next.req->request_id, next.req->prompt_tokens)) {
+            break;
+        }
+        next.kv_allocated = true;
+        running.push_back(std::move(next));
+        waiting.pop_front();
+    }
+
+    active_sequences_.store(running.size(), std::memory_order_relaxed);
+    if (running.empty()) {
+        return;
+    }
+
+    metrics_.scheduler_steps_total.add(1);
+
+    std::size_t token_budget = cfg_.max_tokens_per_step;
+    std::vector<ActiveSeq> still_running;
+    still_running.reserve(running.size());
+
+    for (std::size_t idx = 0; idx < running.size(); ++idx) {
+        auto& seq = running[idx];
+        if (token_budget == 0) {
+            still_running.push_back(std::move(seq));
+            continue;
+        }
+
+        std::int32_t next_tok = 0;
+        bool seq_failed = false;
+
+        if (!seq.prefilled) {
+            const auto& pt = seq.req->prompt_tokens;
+            const std::size_t n = pt.size();
+            for (std::size_t p = 0; p < n; ++p) {
+                next_tok = compute_next_token(seq.req->request_id, pt[p], p);
+            }
+            metrics_.prompt_tokens_total.add(n);
+            token_budget = (token_budget > n) ? (token_budget - n) : 0;
+            seq.prefilled = true;
+            seq.first_token_time = std::chrono::steady_clock::now();
+            seq.last_token_time = seq.first_token_time;
+            const auto ttft = static_cast<std::uint64_t>(
+                std::chrono::duration_cast<std::chrono::microseconds>(
+                    seq.first_token_time - seq.arrival_time)
+                    .count());
+            metrics_.ttft_us.record_us(ttft);
+        } else {
+            while (!kv_.append_token(seq.req->request_id, seq.last_token)) {
+                if (!still_running.empty()) {
+                    ActiveSeq victim = std::move(still_running.back());
+                    still_running.pop_back();
+                    kv_.free_sequence(victim.req->request_id);
+                    victim.kv_allocated = false;
+                    victim.prefilled = false;
+                    victim.generated = 0;
+                    waiting.push_front(std::move(victim));
+                    metrics_.preemptions_total.add(1);
+                } else {
+                    if (seq.req->on_token) {
+                        seq.req->on_token(-1, "", true, "KV cache exhausted");
+                    }
+                    kv_.free_sequence(seq.req->request_id);
+                    metrics_.requests_failed.add(1);
+                    seq_failed = true;
+                    break;
+                }
+            }
+            if (seq_failed) {
+                continue;
+            }
+            const std::size_t token_pos = seq.req->prompt_tokens.size() + seq.generated - 1;
+            next_tok = compute_next_token(seq.req->request_id, seq.last_token, token_pos);
+            token_budget = (token_budget > 0) ? (token_budget - 1) : 0;
+
+            const auto now = std::chrono::steady_clock::now();
+            const auto tpot = static_cast<std::uint64_t>(
+                std::chrono::duration_cast<std::chrono::microseconds>(now - seq.last_token_time)
+                    .count());
+            seq.last_token_time = now;
+            metrics_.tpot_us.record_us(tpot);
+        }
+
+        seq.last_token = next_tok;
+        ++seq.generated;
+        metrics_.generated_tokens_total.add(1);
+
+        const bool is_final = (seq.generated >= seq.req->max_new_tokens);
+        if (seq.req->on_token) {
+            seq.req->on_token(next_tok, detokenize_token(next_tok), is_final, "");
+        }
+
+        if (is_final) {
+            kv_.free_sequence(seq.req->request_id);
+            metrics_.requests_completed.add(1);
+            const auto total_us = static_cast<std::uint64_t>(
+                std::chrono::duration_cast<std::chrono::microseconds>(
+                    std::chrono::steady_clock::now() - seq.arrival_time)
+                    .count());
+            metrics_.request_latency_us.record_us(total_us);
+        } else {
+            still_running.push_back(std::move(seq));
+        }
+    }
+
+    running = std::move(still_running);
+    active_sequences_.store(running.size(), std::memory_order_relaxed);
+}
+
+void ContinuousScheduler::run_loop() {
+    std::vector<ActiveSeq> running;
+    std::deque<ActiveSeq> waiting;
+
+    while (running_.load(std::memory_order_acquire) || !running.empty() || !waiting.empty() ||
+           ingress_.size_approx() > 0) {
+        execute_step(running, waiting);
+        if (running.empty() && waiting.empty() && ingress_.size_approx() == 0) {
+            std::unique_lock<std::mutex> lock(wake_mu_);
+            wake_cv_.wait_for(lock, std::chrono::milliseconds(2), [this] {
+                return !running_.load(std::memory_order_acquire) || ingress_.size_approx() > 0;
+            });
+        }
+    }
+}
+
+}  // namespace infer
