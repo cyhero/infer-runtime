@@ -272,3 +272,55 @@ Release（`-O3 -march=native -Wall -Wextra -Wpedantic`）0 警告；Release、AS
 | c=64 | 44,190 | 41,800 | 40,286 | 40,780 |
 
 差异在运行间噪声范围内（单次运行约 32k 到 45k req/s）；0 错误。
+
+## Phase 4：零拷贝模型加载器、RadixTree 前缀缓存、抢占策略与量化精度评测（v0.4.0）
+
+### 1. 零拷贝 `mmap` GGUF v2/v3 与 Safetensors 读取器
+- **`cpp/include/infer/model_loader.hpp`**、**`cpp/src/gguf_loader.cpp`**、**`cpp/src/safetensors_loader.cpp`**：基于 POSIX 只读 `mmap` 的 RAII 封装（`MmapFile`，通过 `S_ISREG` 拒绝目录/FIFO 等非普通文件），为 GGUF v2/v3 与 Safetensors 张量提供零拷贝 `std::span<const std::uint8_t>` 视图。
+- **不可信输入安全校验**：所有小端读取与维度/偏移乘加均做溢出与越界检查；对张量数、KV 数、数组长度与嵌套深度设上限；拒绝重复键/重复张量名、非法对齐（GGUF `general.alignment` 须为 2 的幂；Safetensors 须满足 dtype 对齐）、字节数不匹配，以及通过区间排序检测并拒绝张量区间重叠。
+- **测试夹具与模糊测试**：`scripts/gen_test_fixtures.py` 生成小型合法 GGUF v2/v3 与 Safetensors 文件；使用 clang 19 + ASan + UBSan 运行两个 libFuzzer 目标（`cpp/fuzz/fuzz_gguf.cpp`、`cpp/fuzz/fuzz_safetensors.cpp`）：
+
+| 目标 | 引擎 | 时长 | 执行次数 | 新增语料 | 崩溃 |
+|---|---|---:|---:|---:|---:|
+| `fuzz_gguf` | clang 19 libFuzzer + ASan + UBSan | 31 秒 | 3,451,701 | 1,459 | 0 |
+| `fuzz_safetensors` | clang 19 libFuzzer + ASan + UBSan | 31 秒 | 3,936,002 | 4,810 | 0 |
+
+### 2. SGLang 风格 RadixTree 前缀缓存与 vLLM 风格抢占策略
+- **`PrefixCacheMode::Radix`**（`PagedKVCache` 默认模式，保留 `PrefixCacheMode::Hash` 用于 A/B 基准与哈希碰撞测试）：压缩 token 序列基数树，基于精确 token 块匹配、部分匹配自动分裂节点、节点级活跃引用计数，以及**叶节点优先的 LRU 淘汰**，在 KV 内存压力下优先保留高频共享前缀。
+- **vLLM 风格抢占策略**（`PreemptionPolicy::Recompute` 与 `PreemptionPolicy::SwapOut`）：
+  - **Recompute**：在 KV 块不足时释放受害者序列的 KV 块，恢复后重算 prompt 与已写入 KV 的历史 token，不重复输出已发送的 token。
+  - **SwapOut**：通过 `swap_out_sequence` / `swap_in_sequence` 将受害者序列的 KV 块换出到受限主机缓冲区（超出 `swap_space_blocks` 时自动回退到重算）。
+  - **修复的问题**：在 `paged_attention_f32` 中加入因果掩码长度 `causal_limit = token_pos + 1`，并在抢占时保留 `generated_tokens`，确保无抢占、Recompute 与 SwapOut 三种模式生成的输出 token **逐 token 完全一致**。
+- **并发折磨测试**：8 线程 `test_radix_concurrency_torture`（共享前缀、节点分裂、fork、CoW、换入换出与淘汰压力）在 Release、ASan+UBSan 与 TSan 下全部通过（0 数据竞争）。
+
+### 3. 前缀缓存 A/B（Hash vs RadixTree）与抢占开销基准
+通过 `./build/bench_engine` 实测（Release `-O3 -march=native`，5 次取中位数）：
+
+| 工作负载（10,000 次请求） | Hash (Kseq/s) | Hash 命中率 | Radix (Kseq/s) | Radix 命中率 | 加速比 |
+|---|---:|---:|---:|---:|---:|
+| 内存压力（64 块，128-tok 系统 + 64-tok 后缀） | 828.16 | 61.37% | **1,630.55** | **62.15%** | **1.97×** |
+| 长前缀（256 块，384-tok 系统 + 128-tok 后缀） | 304.84 | 98.42% | **1,705.13** | 98.42% | **5.59×** |
+
+抢占开销（16 并发请求 × 32 生成 token，`hidden_dim=128`，5 次取中位数）：
+
+| 策略 | KV 块数 | 中位耗时 | 吞吐 | 抢占次数（换出次数） | 相对基线开销 |
+|---|---:|---:|---:|---:|---:|
+| 无抢占（基线） | 256 | 5.62 ms | 91,154 tok/s | 0 (0) | 1.00× |
+| `PreemptionPolicy::Recompute` | 64 | 7.00 ms | 73,181 tok/s | 8 (0) | 1.25× |
+| `PreemptionPolicy::SwapOut` | 64 | 5.53 ms | 92,542 tok/s | 8 (8) | 0.99× |
+
+### 4. 量化精度评测套件（Q8_0 vs Q4_0）
+新增 `BlockQ4_0`（32 元素对称 4-bit 量化块，20 字节 = 相对 FP32 压缩 6.4×，含 NaN/Inf 净化）并与 `BlockQ8_0`（36 字节 = 3.56× 压缩）对比。在 `[512×512]` 合成权重张量（高斯分布、Student-t 重尾分布、含 0.5% 15× 异常值分布）上实测：
+
+| 分布 | Q8_0 余弦相似度 | Q8_0 SQNR | Q8_0 最大 / 平均绝对误差 | Q4_0 余弦相似度 | Q4_0 SQNR | Q4_0 最大 / 平均绝对误差 |
+|---|---:|---:|---:|---:|---:|---:|
+| `gaussian` | 0.999986 | 45.42 dB | 3.85e-04 / 8.98e-05 | 0.995306 | 20.24 dB | 6.95e-03 / 1.63e-03 |
+| `heavy_tailed` | 0.999965 | 41.58 dB | 5.82e-03 / 2.03e-04 | 0.989574 | 16.75 dB | 7.92e-02 / 3.63e-03 |
+| `outliers` | 0.999953 | 40.24 dB | 4.14e-03 / 1.47e-04 | 0.988116 | 16.21 dB | 5.80e-02 / 2.52e-03 |
+
+4 层合成 Transformer 模块逐层误差累积（`attn_qkv 256→768` → `attn_out 768→256` → `ffn_up 256→512` → `ffn_down 512→256`，batch=16）最终输出：
+- `gaussian`：Q8_0 cos = 0.999884（36.33 dB）| Q4_0 cos = 0.981125（14.07 dB）
+- `heavy_tailed`：Q8_0 cos = 0.999805（34.08 dB）| Q4_0 cos = 0.962662（11.12 dB）
+- `outliers`：Q8_0 cos = 0.999725（32.59 dB）| Q4_0 cos = 0.953348（10.30 dB）
+
+*关于困惑度（Perplexity）的说明*：由于本仓库不包含真实预训练大模型权重与评测语料，在随机合成权重上计算困惑度没有实际意义，因此未包含困惑度指标。

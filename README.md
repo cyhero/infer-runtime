@@ -330,3 +330,55 @@ Release (`-O3 -march=native -Wall -Wextra -Wpedantic`) builds with 0 warnings; a
 | c=64 | 44,190 | 41,800 | 40,286 | 40,780 |
 
 Differences are within run-to-run noise (individual runs ranged from ~32k to ~45k req/s); 0 errors.
+
+## Phase 4: Zero-Copy Model Loaders, RadixTree Prefix Cache, Preemption & Quantization Accuracy (v0.4.0)
+
+### 1. Zero-Copy `mmap` GGUF v2/v3 & Safetensors Readers
+- **`cpp/include/infer/model_loader.hpp`**, **`cpp/src/gguf_loader.cpp`**, **`cpp/src/safetensors_loader.cpp`**: POSIX read-only `mmap` RAII wrapper (`MmapFile`, rejects non-regular files like directories/FIFOs via `S_ISREG`) backing zero-copy `std::span<const std::uint8_t>` tensor views for both GGUF (v2/v3) and Safetensors.
+- **Untrusted-input hardening**: checked little-endian reads, overflow-checked dimension/offset arithmetic, bounds caps on tensor/KV/array counts and nesting depth, duplicate key/tensor rejection, strict alignment validation (`general.alignment` power-of-two in GGUF; dtype alignment in Safetensors), exact byte-size verification, and interval-sort overlap rejection.
+- **Fixture generator & fuzzing**: `scripts/gen_test_fixtures.py` generates tiny valid GGUF v2/v3 and Safetensors files; two libFuzzer targets (`cpp/fuzz/fuzz_gguf.cpp`, `cpp/fuzz/fuzz_safetensors.cpp`) compiled with clang 19 + ASan + UBSan:
+
+| Target | Engine | Duration | Executions | New corpus | Crashes |
+|---|---|---:|---:|---:|---:|
+| `fuzz_gguf` | clang 19 libFuzzer + ASan + UBSan | 31 s | 3,451,701 | 1,459 | 0 |
+| `fuzz_safetensors` | clang 19 libFuzzer + ASan + UBSan | 31 s | 3,936,002 | 4,810 | 0 |
+
+### 2. SGLang-Style RadixTree Prefix Cache & vLLM-Style Preemption
+- **`PrefixCacheMode::Radix`** (default in `PagedKVCache`, with `PrefixCacheMode::Hash` retained for A/B comparison and forced-collision testing): compressed token-sequence radix tree over KV blocks with exact token-block equality, automatic edge splitting on partial matches, per-node active reference tracking, and **leaf-first LRU eviction** so hot shared prefixes are preserved under KV pressure.
+- **vLLM-style preemption policies** (`PreemptionPolicy::Recompute` and `PreemptionPolicy::SwapOut`):
+  - **Recompute**: frees victim KV blocks under pressure and replays prompt + already-KV'd generated tokens on resume without re-emitting already-streamed tokens.
+  - **SwapOut**: copies victim KV blocks to a bounded host swap buffer (`swap_out_sequence` / `swap_in_sequence`), falling back to recompute if `swap_space_blocks` is exhausted.
+  - **Fixes made**: causal attention limit (`causal_limit = token_pos + 1`) in `paged_attention_f32` and preserving `generated_tokens` across preemption guarantee **bit-for-bit identical output tokens** between uninterrupted runs, `Recompute`, and `SwapOut`.
+- **Concurrency torture**: 8-thread `test_radix_concurrency_torture` (overlapping prefixes, splits, forks, CoW, swaps, and evictions) passes cleanly under Release, ASan+UBSan, and TSan (0 data races).
+
+### 3. Prefix Cache A/B (Hash vs RadixTree) & Preemption Benchmarks
+Measured via `./build/bench_engine` (Release `-O3 -march=native`, median of 5 runs):
+
+| Workload (10,000 reqs) | Hash (Kseq/s) | Hash hit rate | Radix (Kseq/s) | Radix hit rate | Speedup |
+|---|---:|---:|---:|---:|---:|
+| Pressure (64 blks, 128-tok sys + 64-tok suf) | 828.16 | 61.37% | **1,630.55** | **62.15%** | **1.97×** |
+| Long prefix (256 blks, 384-tok sys + 128-tok suf) | 304.84 | 98.42% | **1,705.13** | 98.42% | **5.59×** |
+
+Preemption cost (16 concurrent requests × 32 generated tokens, `hidden_dim=128`, median of 5 runs):
+
+| Policy | KV blocks | Median wall time | Throughput | Preemptions (swaps) | Overhead vs baseline |
+|---|---:|---:|---:|---:|---:|
+| No preemption (baseline) | 256 | 5.62 ms | 91,154 tok/s | 0 (0) | 1.00× |
+| `PreemptionPolicy::Recompute` | 64 | 7.00 ms | 73,181 tok/s | 8 (0) | 1.25× |
+| `PreemptionPolicy::SwapOut` | 64 | 5.53 ms | 92,542 tok/s | 8 (8) | 0.99× |
+
+### 4. Quantization Accuracy Harness (Q8_0 vs Q4_0)
+Implemented `BlockQ4_0` (32-element symmetric 4-bit block, 20 B = 6.4× compression vs FP32, with NaN/Inf sanitization) alongside `BlockQ8_0` (36 B = 3.56× compression). Measured over `[512×512]` synthetic weight tensors (`gaussian` $\mathcal{N}(0, 0.02)$, `heavy_tailed` Student-t df=3, `outliers` Gaussian + 0.5% 15× outliers):
+
+| Distribution | Q8_0 cos | Q8_0 SQNR | Q8_0 max / mean err | Q4_0 cos | Q4_0 SQNR | Q4_0 max / mean err |
+|---|---:|---:|---:|---:|---:|---:|
+| `gaussian` | 0.999986 | 45.42 dB | 3.85e-04 / 8.98e-05 | 0.995306 | 20.24 dB | 6.95e-03 / 1.63e-03 |
+| `heavy_tailed` | 0.999965 | 41.58 dB | 5.82e-03 / 2.03e-04 | 0.989574 | 16.75 dB | 7.92e-02 / 3.63e-03 |
+| `outliers` | 0.999953 | 40.24 dB | 4.14e-03 / 1.47e-04 | 0.988116 | 16.21 dB | 5.80e-02 / 2.52e-03 |
+
+Cumulative 4-layer Transformer block drift (`attn_qkv 256→768` → `attn_out 768→256` → `ffn_up 256→512` → `ffn_down 512→256`, batch=16) at final `ffn_down` output:
+- `gaussian`: Q8_0 cos = 0.999884 (36.33 dB) | Q4_0 cos = 0.981125 (14.07 dB)
+- `heavy_tailed`: Q8_0 cos = 0.999805 (34.08 dB) | Q4_0 cos = 0.962662 (11.12 dB)
+- `outliers`: Q8_0 cos = 0.999725 (32.59 dB) | Q4_0 cos = 0.953348 (10.30 dB)
+
+*Note on perplexity*: Perplexity is intentionally omitted because this repository ships no pretrained LLM weights or evaluation corpus; computing perplexity on random synthetic weights would not be meaningful.
