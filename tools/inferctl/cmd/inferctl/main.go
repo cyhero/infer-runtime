@@ -14,7 +14,7 @@ import (
 	"github.com/cyhero/infer-runtime/tools/inferctl/internal/preflight"
 )
 
-const version = "0.1.0"
+const version = "0.5.0"
 
 func main() {
 	if len(os.Args) < 2 {
@@ -42,6 +42,7 @@ func usage() {
 	fmt.Println(`inferctl — Unified Operations & Preflight CLI for infer-runtime
 Usage:
   inferctl bench     -url http://127.0.0.1:8080/v1/completions [-body '{...}'] [-c 16] [-d 5s] [--html report.html] [--baseline base.json]
+  inferctl bench     -stream -url http://127.0.0.1:8080/v1/completions [-bodies-file prompts.jsonl] [-c 16] [-d 5s] [--json]  (client TTFT/TPOT)
   inferctl logs      -file serving.jsonl [--json]
   inferctl binsize   -bin ./build-release/infer_server [-top 12] [--json]
   inferctl preflight -dir . [--tls host:443] [--sarif out.sarif] [--html out.html]
@@ -60,7 +61,52 @@ func cmdBench(args []string) {
 	maxReg := fs.Float64("max-p99-regression", 25.0, "max allowed P99 regression %")
 	htmlPath := fs.String("html", "", "write offline SVG HTML report")
 	asJSON := fs.Bool("json", false, "output JSON")
+	stream := fs.Bool("stream", false, "SSE streaming mode: measure client-side TTFT/TPOT")
+	bodiesFile := fs.String("bodies-file", "", "streaming mode: newline-delimited JSON request bodies, sent round-robin")
 	_ = fs.Parse(args)
+
+	if *stream {
+		var bodies []string
+		if *bodiesFile != "" {
+			var err error
+			bodies, err = bench.LoadBodies(*bodiesFile)
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "bodies-file error: %v\n", err)
+				os.Exit(1)
+			}
+			if len(bodies) == 0 {
+				fmt.Fprintln(os.Stderr, "bodies-file contains no request bodies")
+				os.Exit(1)
+			}
+		} else if *body != "" {
+			bodies = []string{*body}
+		}
+		sres, err := bench.RunStream(context.Background(), bench.StreamConfig{
+			URL: *url, Bodies: bodies, Concurrency: *conc, Duration: *dur,
+		})
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "bench error: %v\n", err)
+			os.Exit(1)
+		}
+		if *savePath != "" {
+			b, _ := json.MarshalIndent(sres, "", "  ")
+			_ = os.WriteFile(*savePath, append(b, '\n'), 0644)
+		}
+		if *asJSON {
+			b, _ := json.MarshalIndent(sres, "", "  ")
+			fmt.Println(string(b))
+		} else {
+			fmt.Printf("inferctl bench (stream) | %s | c=%d | %.2fs | bodies=%d\n", sres.URL, sres.Concurrency, sres.DurationSec, sres.Bodies)
+			fmt.Printf("  Throughput : %.1f req/s, %.1f output tok/s (%d ok, %d err)\n", sres.RPS, sres.OutputTokPerS, sres.SuccessReqs, sres.ErrorReqs)
+			fmt.Printf("  TTFT ms    : p50=%.3f  p95=%.3f  p99=%.3f\n", sres.TTFTP50Ms, sres.TTFTP95Ms, sres.TTFTP99Ms)
+			fmt.Printf("  TPOT ms    : p50=%.3f  p95=%.3f  p99=%.3f\n", sres.TPOTP50Ms, sres.TPOTP95Ms, sres.TPOTP99Ms)
+			fmt.Printf("  E2E ms     : p50=%.3f  p95=%.3f  p99=%.3f\n", sres.E2EP50Ms, sres.E2EP95Ms, sres.E2EP99Ms)
+		}
+		if sres.SuccessReqs == 0 {
+			os.Exit(1)
+		}
+		return
+	}
 
 	res, err := bench.Run(context.Background(), bench.Config{
 		URL: *url, Method: *method, Body: *body, Concurrency: *conc, Duration: *dur,
