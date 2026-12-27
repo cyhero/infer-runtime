@@ -221,3 +221,54 @@ Cachegrind（AVX2 构建；Valgrind 3.24 无法解码 EVEX 编码的 VNNI 指令
 - **SIGPIPE 崩溃**：io_uring `WRITE_FIXED` 无法传 `MSG_NOSIGNAL`，SSE 流式过程中客户端断开会导致进程被 SIGPIPE 杀死（退出码 141）；已在服务启动时忽略 `SIGPIPE`。
 - **fd 复用后的过期回调**（原有问题，epoll 同样存在）：调度回调捕获客户端 fd，客户端断开且 fd 被复用后，剩余 token 会写入新客户端；已通过每连接 generation 编号修复。
 - **测试客户端 EINTR**：测试读取函数把被信号中断的 `recv` 当作 EOF；已改为重试。
+
+## 安全加固 / 红蓝对抗（v0.3.0）
+
+Phase 3 对 HTTP/SSE 服务（`epoll` 与 `io_uring` 两种后端）、KV-Cache / 内存池 / 队列、Q8_0 内核以及 `inferctl` 进行了红队攻击，修复了所有真实问题，并加入了永久回归测试（`cpp/tests/test_adversarial.cpp`、`tools/inferctl/internal/preflight/redteam_test.go`）。
+
+### 发现并修复的问题
+
+| # | 组件 | 问题（在 v0.2.0 上复现） | 修复 |
+|---|---|---|---|
+| 1 | HTTP 服务 | 没有空闲/请求头超时：空闲或缓慢发送部分请求头（slowloris）的连接会被无限期保持（v0.2.0 中部分请求在客户端 3 秒超时后仍未关闭）。 | 新增 `idle_timeout_ms`（30 秒）、`header_timeout_ms`（15 秒，缓慢滴送字节不会重置）和 `request_timeout_ms`（60 秒），超时返回 `408 Request Timeout` 并关闭。 |
+| 2 | HTTP 解析器 | `Content-Length: -1` 经 `strtoull` 解析后回绕为 2^64-1，请求却返回 `200 OK`；重复且冲突的 `Content-Length` 静默采用最后一个；不校验请求行、头部名称、裸 LF/CR、obs-fold。 | 严格且有界的解析器（`cpp/src/http_parser.cpp`）：非法/溢出/冲突的 Content-Length 返回 `400`，不支持的版本返回 `505`。 |
+| 3 | HTTP 解析器 | 忽略 `Transfer-Encoding: chunked`（body 被视为空，分块字节残留在缓冲区）。 | 支持分块解码，带溢出检查与 trailer，解码后超限返回 413；同时出现 TE 与 CL 返回 `400`；不支持的编码返回 `501`。 |
+| 4 | HTTP 解析器 | 请求头大小仅受 1 MiB 缓冲区上限约束，且返回 `413`。 | 请求头上限 16 KiB / 100 个字段，超限返回 `431`；body 上限 1 MiB，超限返回 `413`。 |
+| 5 | JSON 处理 | 不校验请求体：`not json` 返回 `200 OK`；字段通过子串查找提取（嵌套的 `"max_tokens"` 可能被误匹配）；负数 `max_tokens` 静默回退为默认值。 | 严格的 RFC 8259 解析器，嵌套深度上限 64（`cpp/src/json_request.cpp`）；非法 JSON、嵌套过深、负数/非整数 `max_tokens` 返回 `400`；超大整数饱和并截断到 128。 |
+| 6 | 前缀缓存 | 前缀缓存命中只依据 64 位块哈希，从不比较内容，一旦哈希碰撞就会把不同 token 前缀的 KV 块混用。 | 每个缓存块保存完整前缀 token，命中必须内容相等；碰撞计入 `prefix_hash_collisions`。测试通过 `prefix_hash_hook` 强制制造碰撞。 |
+| 7 | KV 缓存 | `write_kv` 在写入物理块之前释放了互斥锁，并发的 `free_sequence` 可能在写入前回收该块（代码审查发现的锁范围错误；由于没有测试让这些调用竞争，TSan 未报告）。 | 在持有互斥锁期间完成拷贝。 |
+| 8 | 内存池 / KV 缓存 | 块大小乘积（`num_blocks * stride`、layers*heads*...）未检查 `size_t` 溢出；v0.2.0 上极端配置表现为分配失败而非内存破坏，但索引为 32 位。 | 溢出检查以 `std::invalid_argument` 拒绝不可能的配置；块数必须在 32 位索引范围内。 |
+| 9 | Q8_0 量化 | NaN/Inf 输入会产生非有限的 scale（Inf 输入得到 `scale = inf`），并依赖超出范围的浮点转整数。 | 非有限值不参与 scale 计算；NaN 视为 0，+/-Inf 视为 +/-块内最大值；输出保持有限。 |
+| 10 | inferctl preflight | 规则绕过：Dockerfile `USER 0` / `USER 0:0` 未被报告为 root；k8s `privileged:true`、`privileged: True`；nginx `ssl_protocols TLSv1.0`。 | 识别数字形式的 root，并以最后一个 USER 为准；k8s 正则容忍大小写与空格；按 token 匹配 TLSv1.0/TLSv1.1/SSLv3。 |
+| 11 | inferctl preflight | 扫描目录中的 FIFO 会让 `os.ReadFile` 永久阻塞（扫描挂起）；2 MiB 限制在读取整个文件之后才检查，且符号链接使用的是链接自身大小，因此指向超大文件的符号链接会被完整读入。 | 非阻塞打开，对打开后的目标检查是否为普通文件，并限制读取大小。符号链接环不会导致挂起（WalkDir 不跟随符号链接）。 |
+| 12 | inferctl logs | 超过 4 MiB 的行会让 `bufio.Scanner` 报 `token too long`，导致整个分析中止。 | 改用 `bufio.Reader` 读行；超过 4 MiB 的行被跳过并计入 `oversized_lines`，分析继续。大于 1 MB 且小于 4 MB 的行原本就能正常处理。 |
+| 13 | inferctl binsize | 参数为 FIFO 时会在 `elf.Open` 中永久阻塞。 | 非普通文件直接返回错误。符号链接环原本就能正常报错（`too many levels of symbolic links`）。 |
+
+XSS：`preflight` 与 `bench` 的 HTML 报告原本已用 `html.EscapeString` 转义所有用户可控字符串；新增了包含 `<script>`、`<img onerror>`、`<svg onload>` 以及属性逃逸载荷的测试，全部通过。未发现 XSS。
+
+未复现 / 未发现问题：连接风暴（3000 次连接，包含突然 RST 与部分请求，以及 500 个并发空闲连接）后两种后端仍可正常响应；引用计数下溢 / 重复释放原本已有防护；MPMC/SPSC 队列折磨测试（4 生产者 × 4 消费者 × 5 万）结果正确；深度嵌套 JSON 在旧实现中也不会导致栈溢出，因为旧的提取逻辑不是递归的（现在同样有深度限制）。
+
+### 模糊测试
+
+| 目标 | 引擎 | 时长 | 执行次数 | 崩溃 |
+|---|---|---:|---:|---:|
+| `fuzz_http_parser`（HTTP 解析器 + 分块解码） | clang 19 libFuzzer + ASan + UBSan | 31 秒 | 2,503,907 | 0 |
+| `fuzz_json`（JSON 校验 + completions 字段提取） | clang 19 libFuzzer + ASan + UBSan | 31 秒 | 1,504,937 | 0 |
+| `FuzzLogsAnalyze` | go test -fuzz | 8 秒 | 498,026 | 0 |
+| `FuzzPreflightRenderHTML` | go test -fuzz | 8 秒 | 78,011 | 0 |
+| `FuzzBinsize` | go test -fuzz | 8 秒 | 91,462 | 0 |
+| `FuzzPreflightScan` | go test -fuzz | 8 秒 | 64,713 | 0 |
+
+### 验证与性能
+
+Release（`-O3 -march=native -Wall -Wextra -Wpedantic`）0 警告；Release、ASan+UBSan、TSan 下全部测试通过；pybind11 模块可导入；`go vet ./...` 与 `go test -race ./...` 通过。
+
+`inferctl bench` completions（8 tokens），3 次 × 5 秒取中位数，与同一台机器上紧接着运行的 v0.2.0 二进制对比：
+
+| completions | v0.2.0 epoll | v0.3.0 epoll | v0.2.0 io_uring | v0.3.0 io_uring |
+|---|---:|---:|---:|---:|
+| c=8 | 36,594 | 36,856 | 35,216 | 35,717 |
+| c=32 | 40,056 | 38,153 | 38,373 | 40,410 |
+| c=64 | 44,190 | 41,800 | 40,286 | 40,780 |
+
+差异在运行间噪声范围内（单次运行约 32k 到 45k req/s）；0 错误。

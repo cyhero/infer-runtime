@@ -151,7 +151,7 @@ sched.stop()
 ## Roadmap
 
 - **v0.1.0**: C++20 core engine, `epoll` HTTP/SSE server, AVX2+FMA `Q8_0` & Paged Attention kernels, `pybind11` bindings, consolidated `inferctl` CLI.
-- **v0.2.0 (Current)**: completion-based `io_uring` backend (`--backend epoll|io_uring`, optional `--sqpoll`, registered buffers, epoll fallback), Q8_0 4×4 register-blocked VNNI kernel, cache-line padding of scheduler atomics.
+- **v0.2.0**: completion-based `io_uring` backend (`--backend epoll|io_uring`, optional `--sqpoll`, registered buffers, epoll fallback), Q8_0 4×4 register-blocked VNNI kernel, cache-line padding of scheduler atomics.
 - **Phase 3**: Red-Team vs Blue-Team adversarial hardening, HTTP/SSE fuzzing, and KV-Cache concurrency torture tests.
 - **Phase 4**: Zero-copy `mmap` GGUF/safetensors reader + RadixTree prefix cache.
 
@@ -277,3 +277,56 @@ False-sharing micro-benchmark (`bench_engine`, 3 atomics packed in one line vs `
 ./build-release/infer_server --port 8080 --backend io_uring --sqpoll # + kernel SQ polling thread
 ./build-release/infer_server --port 8080 --backend epoll            # readiness-based epoll (default)
 ```
+
+## Security hardening / Red-Blue (v0.3.0)
+
+Phase 3 attacked the HTTP/SSE server (both `epoll` and `io_uring` backends), the KV-cache / memory pool / queues, the Q8_0 kernels and `inferctl`, then fixed every real issue and added permanent regression tests (`cpp/tests/test_adversarial.cpp`, `tools/inferctl/internal/preflight/redteam_test.go`).
+
+### Bugs found and fixed
+
+| # | Component | Issue (reproduced on v0.2.0) | Fix |
+|---|---|---|---|
+| 1 | HTTP server | No idle/header timeout: an idle or slow partial-header (slowloris) connection was held open indefinitely (v0.2.0: partial request still open after 3 s client timeout). | `idle_timeout_ms` (30 s), `header_timeout_ms` (15 s, not reset by dripped bytes) and `request_timeout_ms` (60 s) -> `408 Request Timeout` and close. |
+| 2 | HTTP parser | `Content-Length: -1` was parsed with `strtoull` (wraps to 2^64-1) and the request was answered `200 OK`; duplicate/conflicting `Content-Length` silently used the last value; no validation of request line, header names, bare LF/CR, obs-fold. | Strict bounded parser (`cpp/src/http_parser.cpp`): invalid/overflowing/conflicting Content-Length -> `400`, unsupported version -> `505`. |
+| 3 | HTTP parser | `Transfer-Encoding: chunked` was ignored (body treated as empty, chunk bytes left in the buffer). | Chunked decoding with overflow checks, trailers, 413 on oversized decoded bodies; TE+CL -> `400`; unsupported codings -> `501`. |
+| 4 | HTTP parser | Header size only bounded by the 1 MiB buffer cap, answered `413`. | Header limit 16 KiB / 100 fields -> `431`; body limit 1 MiB -> `413`. |
+| 5 | JSON handling | Request body was not validated: `not json` returned `200 OK`; fields were extracted by substring search (a nested `"max_tokens"` could match); negative `max_tokens` silently fell back to the default. | Strict RFC 8259 parser with depth limit 64 (`cpp/src/json_request.cpp`); invalid JSON, too-deep nesting, negative/non-integer `max_tokens` -> `400`; huge integers saturate and are clamped to 128. |
+| 6 | Prefix cache | Prefix-cache hits were keyed only by the 64-bit block hash; content was never compared, so a hash collision would alias KV blocks of different token prefixes. | Each cached block stores its full prefix tokens; a hit requires content equality. Collisions are counted in `prefix_hash_collisions`. Test forces collisions with `prefix_hash_hook`. |
+| 7 | KV cache | `write_kv` released the mutex before copying into the physical block, so a concurrent `free_sequence` could recycle the block before the write (lock-scope bug found by inspection; TSan did not report it because no test raced those calls). | Copy performed while holding the mutex. |
+| 8 | Memory pool / KV cache | Block-size products (`num_blocks * stride`, layers*heads*...) were not checked for `size_t` overflow; on v0.2.0 extreme configs failed with allocation failure rather than corruption, but indices are 32-bit. | Overflow checks reject impossible configurations with `std::invalid_argument`; block counts must fit the 32-bit index range. |
+| 9 | Q8_0 quantization | NaN/Inf inputs produced a non-finite scale (Inf input -> `scale = inf`) and relied on out-of-range float-to-int conversion. | Non-finite values are excluded from the scale; NaN -> 0, +/-Inf -> +/-block max; outputs stay finite. |
+| 10 | inferctl preflight | Rule bypasses: Dockerfile `USER 0` / `USER 0:0` not reported as root; k8s `privileged:true`, `privileged: True`; nginx `ssl_protocols TLSv1.0`. | Numeric root detection and last-USER-wins; case/space tolerant k8s regexes; TLSv1.0/TLSv1.1/SSLv3 token matching. |
+| 11 | inferctl preflight | A FIFO in the scan tree blocked `os.ReadFile` forever (scan hang); the 2 MiB limit was checked only after reading the whole file, and a symlink's own size was used, so a symlink to a huge file was read fully. | Non-blocking open, regular-file check on the opened target, bounded read. Symlink loops did not hang (WalkDir does not follow them). |
+| 12 | inferctl logs | A line > 4 MiB made `bufio.Scanner` fail with `token too long`, aborting the whole analysis. | Lines are read with `bufio.Reader`; lines > 4 MiB are skipped and counted in `oversized_lines`; analysis continues. Lines > 1 MB and < 4 MB already worked. |
+| 13 | inferctl binsize | A FIFO argument blocked forever in `elf.Open`. | Non-regular files are rejected with an error. Symlink loops already failed cleanly (`too many levels of symbolic links`). |
+
+XSS: `preflight` and `bench` HTML reports already escaped all user-controlled strings with `html.EscapeString`; tests with `<script>`, `<img onerror>`, `<svg onload>` and attribute-breaking payloads were added and pass. No XSS was found.
+
+Not reproduced / no issue found: connection storms (3000 connects with abrupt RST and partial requests, 500 concurrent idle connections) left both backends responsive; refcount underflow / double free were already guarded; MPMC/SPSC queue torture (4 producers x 4 consumers x 50k) was correct; deeply nested JSON could not overflow the stack before because the old extractor was not recursive (it is now depth-limited anyway).
+
+### Fuzzing
+
+| Target | Engine | Time | Executions | Crashes |
+|---|---|---:|---:|---:|
+| `fuzz_http_parser` (HTTP parser + chunked decoder) | clang 19 libFuzzer + ASan + UBSan | 31 s | 2,503,907 | 0 |
+| `fuzz_json` (JSON validator + completions extraction) | clang 19 libFuzzer + ASan + UBSan | 31 s | 1,504,937 | 0 |
+| `FuzzLogsAnalyze` | go test -fuzz | 8 s | 498,026 | 0 |
+| `FuzzPreflightRenderHTML` | go test -fuzz | 8 s | 78,011 | 0 |
+| `FuzzBinsize` | go test -fuzz | 8 s | 91,462 | 0 |
+| `FuzzPreflightScan` | go test -fuzz | 8 s | 64,713 | 0 |
+
+Build the C++ fuzzers with `clang++ -std=c++20 -fsanitize=fuzzer,address,undefined -Icpp/include cpp/fuzz/fuzz_http_parser.cpp cpp/src/http_parser.cpp cpp/src/json_request.cpp -o build-fuzz/fuzz_http_parser`.
+
+### Verification and performance
+
+Release (`-O3 -march=native -Wall -Wextra -Wpedantic`) builds with 0 warnings; all tests pass in Release, ASan+UBSan and TSan; pybind11 module imports; `go vet ./...` and `go test -race ./...` pass.
+
+`inferctl bench` completions (8 tokens), median of 3 x 5 s, measured back-to-back against the v0.2.0 binary on the same machine:
+
+| completions | v0.2.0 epoll | v0.3.0 epoll | v0.2.0 io_uring | v0.3.0 io_uring |
+|---|---:|---:|---:|---:|
+| c=8 | 36,594 | 36,856 | 35,216 | 35,717 |
+| c=32 | 40,056 | 38,153 | 38,373 | 40,410 |
+| c=64 | 44,190 | 41,800 | 40,286 | 40,780 |
+
+Differences are within run-to-run noise (individual runs ranged from ~32k to ~45k req/s); 0 errors.
