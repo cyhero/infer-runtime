@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(infer_runtime VERSION 0.6.0 LANGUAGES CXX)
+project(infer_runtime VERSION 0.7.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -19,6 +19,7 @@ add_library(infer_core STATIC
     cpp/src/safetensors_loader.cpp
     cpp/src/tokenizer.cpp
     cpp/src/llama_model.cpp
+    cpp/src/sampling.cpp
 )
 target_include_directories(infer_core PUBLIC cpp/include)
 target_compile_options(infer_core PRIVATE -Wall -Wextra -Wpedantic)
@@ -51,7 +52,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     target_link_libraries(infer_server PRIVATE infer_server_lib)
 endif()
 
-add_executable(test_engine cpp/tests/test_engine.cpp cpp/tests/test_adversarial.cpp cpp/tests/test_model_loader.cpp cpp/tests/test_phase4.cpp cpp/tests/test_phase6.cpp)
+add_executable(test_engine cpp/tests/test_engine.cpp cpp/tests/test_adversarial.cpp cpp/tests/test_model_loader.cpp cpp/tests/test_phase4.cpp cpp/tests/test_phase6.cpp cpp/tests/test_phase7.cpp)
 target_compile_options(test_engine PRIVATE -Wall -Wextra -Wpedantic)
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     target_link_libraries(test_engine PRIVATE infer_server_lib)

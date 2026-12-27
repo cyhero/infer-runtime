@@ -434,3 +434,48 @@ Phase 6 补齐了 Phase 5 留下的两个核心短板：通过仓库自研零拷
 ### 4. 验证结果与客观局限
 - **测试验证**：Release（`-Wall -Wextra -Wpedantic` 零警告）、**ASan+UBSan**、**TSan** 下全部 29 项测试 100% 通过，覆盖部分命中、100% 全量命中、4 线程并发、LRU 淘汰与 Recompute/SwapOut 抢占下的输出等价性，以及真实 SmolLM2-135M 端到端 HTTP 推理（无权重时自动干净跳过）；`pybind11` 与 `inferctl`（`go vet`、`go test -race`）全部通过。
 - **当前局限**：目前为纯 CPU 后端（尚未接入 CUDA/GPU）；仅实现贪心 argmax 解码（尚未实现 temperature/top-p/top-k 采样）；批量 GEMM 目前作用于单序列 prefill，尚未将多并发序列的 decode 步合并为跨序列批量 GEMM。
+
+---
+
+## Phase 7：跨序列融合批量 Decode、分块 Prefill 与可复现采样（v0.7.0）
+
+Phase 7 将多个并发真实模型序列的 decode 步融合为单次批量前向计算，使 QKV/O 投影、SwiGLU MLP 和 LM Head 在多序列间共享权重读取；同时加入可选分块 prefill，以及经过严格参数校验的完整采样与停止序列控制。
+
+### 1. 跨序列融合批量 Decode 与分块 Prefill
+- **融合批量 Decode**（`LlamaModel::forward_decode_batch`，位于 `cpp/src/llama_model.cpp`，已接入 `ContinuousScheduler::execute_step`）：
+  - 单步内所有处于 decode 阶段的活跃序列合并为一次 `M = B` 的批量 GEMM（共享权重读取），同时对每条序列独立执行 RoPE、KV 写入与并行 GQA Paged Attention（`B × num_heads` 并行拆分）。
+  - 将 `LlamaModel::linear_forward` 升级为对 `M == 1` 与 `M > 1` 统一按输出行 `N` 切分到 `--threads` 线程，既保持全部核心满载，又让每个加载的权重块在 `B` 条序列间复用。
+  - 默认开启（可通过 `--no-batched-decode` 关闭做 A/B 对比）。
+- **可选分块 Prefill**（`--prefill-chunk-size <N>`）：限制每步处理的 prompt token 上限，避免长 prompt 阻塞活跃序列的 decode 吐字。
+
+### 2. 采样策略、停止序列与严格参数校验
+- **采样引擎**（`cpp/include/infer/sampling.hpp`、`cpp/src/sampling.cpp`）：
+  - 支持 `temperature`（默认 `0.0` 即贪心 argmax）、`top_k`、`top_p`（核采样）、`repetition_penalty`（CTRL/HF 定义）、`stop`（单个字符串或最多 16 个非空字符串数组，单条 ≤256 字节）以及请求级 `seed`。
+  - **跨抢占可复现**：每步随机数由 `SplitMix64(seed ^ SplitMix64(step_index))` 确定性生成，保证在 `Recompute` 与 `SwapOut` 抢占及任意批处理顺序下采样结果完全一致。
+  - **严格校验**：非法类型或越界参数（`temperature < 0`、`top_k < 0`、`top_p <= 0 || top_p > 1`、`repetition_penalty <= 0`、空停止串或负 `seed`）直接返回 HTTP `400 Bad Request`。
+
+### 3. 正确性复核与交错 A/B 基准测试（`SmolLM2-135M`，8 线程）
+- **Hugging Face FP32 精度复核**（`scripts/verify_reference.py`）：完全保持一致——分词 100% 一致，`max_abs_err = 3.7e-5`，`min_cos = 0.99999988`，96/96 贪心 token 完全一致，葛底斯堡演说困惑度 `9.7502` vs HF `9.7501`。
+- **批量 vs 单序列等价性**：在 F32 与 Q8_0 的全部并发档位（`c = 1, 2, 4, 8`）下，融合批量 decode 与单序列贪心输出 100% 逐 token 一致。
+
+通过 `./build-release/bench_real_model --mode bench_batched_decode --threads 8 --max-new-tokens 16` 实测（每并发档位 3 轮交错 A/B 中位数）：
+
+#### Q8_0 模式（SmolLM2-135M，8 线程）
+| 并发数 | 未融合 tok/s | 融合批量 tok/s | 吞吐加速 | 未融合平均 TPOT | 融合平均 TPOT | 输出完全一致 |
+|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 81.06 | 89.09 | 1.10× | 11.01 ms | 10.08 ms | YES |
+| 2 | 80.86 | **122.16** | **1.51×** | 23.29 ms | **13.86 ms** (-40.5%) | YES |
+| 4 | 84.66 | **156.55** | **1.85×** | 44.24 ms | **21.93 ms** (-50.4%) | YES |
+| 8 | 96.97 | **178.56** | **1.84×** | 75.36 ms | **36.19 ms** (-52.0%) | YES |
+
+#### F32 模式（SmolLM2-135M，8 线程）
+| 并发数 | 未融合 tok/s | 融合批量 tok/s | 吞吐加速 | 未融合平均 TPOT | 融合平均 TPOT | 输出完全一致 |
+|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 46.46 | 44.98 | 0.97×（-3.2%，测量波动） | 20.07 ms | 21.29 ms | YES |
+| 2 | 47.22 | **71.34** | **1.51×** | 40.45 ms | **25.50 ms** (-37.0%) | YES |
+| 4 | 52.52 | **123.17** | **2.35×** | 72.91 ms | **28.33 ms** (-61.1%) | YES |
+| 8 | 51.16 | **139.11** | **2.72×** | 150.74 ms | **47.54 ms** (-68.5%) | YES |
+
+### 4. 验证与客观局限
+- **验证**：Release（零警告）、**ASan+UBSan**、**TSan** 下全部 33 项 C++20 测试 100% 通过；`pybind11` 与 `inferctl`（`go vet`、`go test -race`）全部通过。
+- **局限**：仍为纯 CPU 后端；`forward_decode_batch` 每次调用仍存在临时缓冲区分配（无分配 decode 与热点算子剖析留待 Phase 8）；prefill 与 decode 在同一步内分两段执行而非合并为单次不规则矩阵乘；SSE 流式输出遇到跨多 token 边界的停止序列时，前序 token 可能已提前发给客户端（非流式 JSON 会完整裁剪）。

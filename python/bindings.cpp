@@ -66,7 +66,7 @@ PYBIND11_MODULE(infer_runtime, m) {
         .def(py::init<const infer::SchedulerConfig&>())
         .def("start", &infer::ContinuousScheduler::start)
         .def("stop", &infer::ContinuousScheduler::stop)
-        .def("infer_sync", &infer::ContinuousScheduler::infer_sync,
+        .def("infer_sync", py::overload_cast<const std::string&, std::size_t>(&infer::ContinuousScheduler::infer_sync),
              py::arg("prompt"), py::arg("max_new_tokens") = 16,
              py::call_guard<py::gil_scoped_release>())
         .def("kv_stats", [](const infer::ContinuousScheduler& s) { return s.kv_cache().stats(); });

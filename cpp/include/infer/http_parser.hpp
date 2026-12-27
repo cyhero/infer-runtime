@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace infer {
 
@@ -47,6 +48,24 @@ struct CompletionRequestJson {
     std::uint64_t max_tokens = 0;   // saturated at UINT64_MAX
     bool has_stream = false;
     bool stream = false;
+    bool has_temperature = false;
+    bool temperature_valid = false;
+    double temperature = 0.0;
+    bool has_top_k = false;
+    bool top_k_valid = false;
+    std::uint64_t top_k = 0;
+    bool has_top_p = false;
+    bool top_p_valid = false;
+    double top_p = 1.0;
+    bool has_repetition_penalty = false;
+    bool repetition_penalty_valid = false;
+    double repetition_penalty = 1.0;
+    bool has_stop = false;
+    bool stop_valid = false;
+    std::vector<std::string> stop_sequences;
+    bool has_seed = false;
+    bool seed_valid = false;
+    std::uint64_t seed = 0;
 };
 
 CompletionRequestJson parse_completion_json(std::string_view body, std::size_t max_depth = 64);

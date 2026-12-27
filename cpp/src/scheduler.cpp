@@ -146,6 +146,15 @@ bool ContinuousScheduler::submit(std::shared_ptr<InferenceRequest> req) {
     if (!req) {
         return false;
     }
+    std::string verr;
+    if (!validate_sampling_params(req->sampling, verr)) {
+        metrics_.requests_total.add(1);
+        metrics_.requests_failed.add(1);
+        if (req->on_token) {
+            req->on_token(-1, "", true, verr);
+        }
+        return false;
+    }
     if (req->request_id == 0) {
         req->request_id = next_req_id_.fetch_add(1, std::memory_order_relaxed);
     }
@@ -166,11 +175,26 @@ bool ContinuousScheduler::submit(std::shared_ptr<InferenceRequest> req) {
 
 InferenceResult ContinuousScheduler::infer_sync(const std::string& prompt,
                                                 std::size_t max_new_tokens) {
+    return infer_sync(prompt, max_new_tokens, SamplingParams{});
+}
+
+InferenceResult ContinuousScheduler::infer_sync(const std::string& prompt,
+                                                std::size_t max_new_tokens,
+                                                const SamplingParams& sampling) {
+    std::string verr;
+    if (!validate_sampling_params(sampling, verr)) {
+        InferenceResult res;
+        res.ok = false;
+        res.error = verr;
+        return res;
+    }
+
     auto req = std::make_shared<InferenceRequest>();
     req->prompt = prompt;
     req->prompt_tokens = tokenize(prompt);
     req->max_new_tokens = max_new_tokens;
     req->stream = false;
+    req->sampling = sampling;
 
     const auto start = std::chrono::steady_clock::now();
     std::promise<InferenceResult> prom;
@@ -183,8 +207,9 @@ InferenceResult ContinuousScheduler::infer_sync(const std::string& prompt,
     bool first_seen = false;
     const bool real_model = has_real_model();
     const InferenceRequest* req_raw = req.get();
+    const auto stop_seqs = sampling.stop_sequences;
 
-    req->on_token = [accum, start, first_seen, real_model, req_raw, &prom](
+    req->on_token = [accum, start, first_seen, real_model, req_raw, stop_seqs, &prom](
                         std::int32_t tok,
                         const std::string& text,
                         bool is_final,
@@ -205,11 +230,17 @@ InferenceResult ContinuousScheduler::infer_sync(const std::string& prompt,
                 std::chrono::duration_cast<std::chrono::microseconds>(now - start).count());
         }
         accum->output_tokens.push_back(tok);
-        if (!real_model && !accum->text.empty()) {
-            accum->text.push_back(' ');
+        if (!text.empty()) {
+            if (!real_model && !accum->text.empty()) {
+                accum->text.push_back(' ');
+            }
+            accum->text += text;
         }
-        accum->text += text;
         if (is_final) {
+            std::size_t trim_pos = 0;
+            if (find_stop_sequence(accum->text, stop_seqs, trim_pos)) {
+                accum->text.resize(trim_pos);
+            }
             accum->ok = true;
             accum->total_latency_us = static_cast<std::uint64_t>(
                 std::chrono::duration_cast<std::chrono::microseconds>(now - start).count());
@@ -226,10 +257,11 @@ InferenceResult ContinuousScheduler::infer_sync(const std::string& prompt,
     return fut.get();
 }
 
-std::int32_t ContinuousScheduler::compute_next_token_synthetic(std::uint64_t seq_id,
-                                                               std::int32_t input_token,
-                                                               std::size_t token_pos,
-                                                               bool write_kv) {
+void ContinuousScheduler::compute_logits_synthetic(std::uint64_t seq_id,
+                                                   std::int32_t input_token,
+                                                   std::size_t token_pos,
+                                                   bool write_kv,
+                                                   std::vector<float>& out_logits) {
     const std::size_t d = cfg_.hidden_dim;
     const std::size_t v = cfg_.vocab_size;
     const auto tok_idx = static_cast<std::size_t>(input_token >= 0 ? input_token : 0) % v;
@@ -261,19 +293,23 @@ std::int32_t ContinuousScheduler::compute_next_token_synthetic(std::uint64_t seq
         attn_out[i] += x[i];
     }
 
-    std::vector<float> logits(v);
-    gemm_q8_0(attn_out.data(), w_lm_q8_.data(), logits.data(), 1, v, d);
-
-    std::size_t best_id = 0;
-    float best_val = logits[0];
+    out_logits.resize(v);
+    gemm_q8_0(attn_out.data(), w_lm_q8_.data(), out_logits.data(), 1, v, d);
     for (std::size_t i = 1; i < v; ++i) {
-        const float score = logits[i] + 0.001f * static_cast<float>((i + token_pos) % 7);
-        if (score > best_val) {
-            best_val = score;
-            best_id = i;
-        }
+        out_logits[i] += 0.001f * static_cast<float>((i + token_pos) % 7);
     }
-    return static_cast<std::int32_t>(best_id);
+}
+
+std::int32_t ContinuousScheduler::sample_synthetic(std::uint64_t seq_id,
+                                                   std::int32_t input_token,
+                                                   std::size_t token_pos,
+                                                   bool write_kv,
+                                                   const SamplingParams& sampling,
+                                                   const std::vector<std::int32_t>& seen_tokens,
+                                                   std::uint64_t step_index) {
+    std::vector<float> logits;
+    compute_logits_synthetic(seq_id, input_token, token_pos, write_kv, logits);
+    return sample_next_token(logits.data(), logits.size(), sampling, seen_tokens, step_index);
 }
 
 void ContinuousScheduler::execute_step(std::vector<ActiveSeq>& running,
@@ -360,6 +396,8 @@ void ContinuousScheduler::execute_step(std::vector<ActiveSeq>& running,
             }
             victim.kv_allocated = false;
             victim.prefilled = false;
+            victim.prefill_started = false;
+            victim.prefill_pos = 0;
             metrics_.preemptions_recompute_total.add(1);
         }
         metrics_.preemptions_total.add(1);
@@ -367,146 +405,55 @@ void ContinuousScheduler::execute_step(std::vector<ActiveSeq>& running,
     };
 
     const bool real_model = has_real_model();
-    std::vector<float> logits;
-    if (real_model) {
-        logits.resize(model_->config().vocab_size);
-    }
+    const std::size_t vocab_size = real_model ? model_->config().vocab_size : cfg_.vocab_size;
 
-    for (std::size_t idx = 0; idx < running.size(); ++idx) {
-        auto& seq = running[idx];
-        if (token_budget == 0) {
-            still_running.push_back(std::move(seq));
-            continue;
+    auto build_seen_tokens = [](const ActiveSeq& seq) {
+        std::vector<std::int32_t> seen;
+        if (seq.req->sampling.repetition_penalty == 1.0f) {
+            return seen;
         }
+        seen.reserve(seq.req->prompt_tokens.size() + seq.generated_tokens.size());
+        seen.insert(seen.end(), seq.req->prompt_tokens.begin(), seq.req->prompt_tokens.end());
+        seen.insert(seen.end(), seq.generated_tokens.begin(), seq.generated_tokens.end());
+        return seen;
+    };
 
-        std::int32_t next_tok = 0;
-        bool seq_failed = false;
-
-        if (!seq.prefilled) {
-            if (!seq.generated_tokens.empty()) {
-                // Recompute KV state for prompt + already-KV'd generated tokens without re-emitting.
-                std::vector<std::int32_t> replay = seq.req->prompt_tokens;
-                if (seq.generated_tokens.size() > 1) {
-                    replay.insert(replay.end(),
-                                  seq.generated_tokens.begin(),
-                                  seq.generated_tokens.end() - 1);
-                }
-                const std::size_t cached = kv_->ready_prefix_tokens(seq.req->request_id);
-                const std::size_t start_pos = std::min(cached, replay.size());
-                if (start_pos > 0) {
-                    metrics_.prefix_skipped_tokens_total.add(start_pos);
-                }
-                const std::size_t to_compute = replay.size() - start_pos;
-                if (to_compute > 0) {
-                    if (real_model) {
-                        model_->forward_batch(*kv_, seq.req->request_id,
-                                              replay.data() + start_pos, to_compute,
-                                              start_pos, true, nullptr);
-                    } else {
-                        for (std::size_t p = start_pos; p < replay.size(); ++p) {
-                            (void)compute_next_token_synthetic(seq.req->request_id, replay[p], p, true);
-                        }
-                    }
-                    kv_->mark_kv_ready(seq.req->request_id, replay.size());
-                }
-                token_budget = (token_budget > to_compute) ? (token_budget - to_compute) : 0;
-                seq.prefilled = true;
-                still_running.push_back(std::move(seq));
-                continue;
-            }
-
-            const auto& pt = seq.req->prompt_tokens;
-            const std::size_t n = pt.size();
-            const std::size_t cached = kv_->ready_prefix_tokens(seq.req->request_id);
-            // If all prompt tokens are already cached, recompute only the last token
-            // without overwriting shared KV so exact logits exist for token n - 1.
-            const std::size_t start_pos = (cached >= n && n > 0) ? (n - 1) : cached;
-            const bool write_kv = (cached < n);
-            const std::size_t skipped = start_pos;
-            const std::size_t to_compute = (n > start_pos) ? (n - start_pos) : 0;
-
-            seq.req->cached_prompt_tokens = skipped;
-            if (skipped > 0) {
-                metrics_.prefix_skipped_tokens_total.add(skipped);
-            }
-
-            if (real_model) {
-                model_->forward_batch(*kv_, seq.req->request_id,
-                                      pt.data() + start_pos, to_compute,
-                                      start_pos, write_kv, logits.data());
-                next_tok = LlamaModel::argmax(logits.data(), logits.size());
-            } else {
-                for (std::size_t p = start_pos; p < n; ++p) {
-                    next_tok = compute_next_token_synthetic(seq.req->request_id, pt[p], p, write_kv);
-                }
-            }
-            if (write_kv) {
-                kv_->mark_kv_ready(seq.req->request_id, n);
-            }
-
-            metrics_.prompt_tokens_total.add(n);
-            token_budget = (token_budget > to_compute) ? (token_budget - to_compute) : 0;
-            seq.prefilled = true;
-            seq.first_token_time = std::chrono::steady_clock::now();
-            seq.last_token_time = seq.first_token_time;
-            const auto ttft = static_cast<std::uint64_t>(
-                std::chrono::duration_cast<std::chrono::microseconds>(
-                    seq.first_token_time - seq.arrival_time)
-                    .count());
-            metrics_.ttft_us.record_us(ttft);
-        } else {
-            while (!kv_->append_token(seq.req->request_id, seq.last_token)) {
-                if (running.size() > idx + 1) {
-                    ActiveSeq victim = std::move(running.back());
-                    running.pop_back();
-                    preempt_victim(std::move(victim));
-                } else if (!still_running.empty()) {
-                    ActiveSeq victim = std::move(still_running.back());
-                    still_running.pop_back();
-                    preempt_victim(std::move(victim));
-                } else {
-                    if (seq.req->on_token) {
-                        seq.req->on_token(-1, "", true, "KV cache exhausted");
-                    }
-                    kv_->free_sequence(seq.req->request_id);
-                    metrics_.requests_failed.add(1);
-                    seq_failed = true;
-                    break;
-                }
-            }
-            if (seq_failed) {
-                continue;
-            }
-            const std::size_t token_pos = seq.req->prompt_tokens.size() + seq.generated - 1;
-            if (real_model) {
-                model_->forward_batch(*kv_, seq.req->request_id,
-                                      &seq.last_token, 1, token_pos,
-                                      true, logits.data());
-                next_tok = LlamaModel::argmax(logits.data(), logits.size());
-            } else {
-                next_tok = compute_next_token_synthetic(seq.req->request_id, seq.last_token, token_pos, true);
-            }
-            kv_->mark_kv_ready(seq.req->request_id, token_pos + 1);
-            token_budget = (token_budget > 0) ? (token_budget - 1) : 0;
-
-            const auto now = std::chrono::steady_clock::now();
-            const auto tpot = static_cast<std::uint64_t>(
-                std::chrono::duration_cast<std::chrono::microseconds>(now - seq.last_token_time)
-                    .count());
-            seq.last_token_time = now;
-            metrics_.tpot_us.record_us(tpot);
-        }
-
+    auto emit_token_and_update = [&](ActiveSeq& seq, std::int32_t next_tok) {
         seq.last_token = next_tok;
         seq.generated_tokens.push_back(next_tok);
         ++seq.generated;
         metrics_.generated_tokens_total.add(1);
 
+        std::string tok_text = detokenize_token(next_tok);
+        bool hit_stop = false;
+        if (!seq.req->sampling.stop_sequences.empty()) {
+            const std::size_t prev_len = seq.generated_text.size();
+            if (!real_model && !seq.generated_text.empty()) {
+                seq.generated_text.push_back(' ');
+            }
+            seq.generated_text += tok_text;
+            std::size_t trim_pos = 0;
+            if (find_stop_sequence(seq.generated_text, seq.req->sampling.stop_sequences, trim_pos)) {
+                hit_stop = true;
+                if (trim_pos <= prev_len) {
+                    tok_text.clear();
+                } else {
+                    const std::size_t prefix_start =
+                        (!real_model && prev_len > 0) ? (prev_len + 1) : prev_len;
+                    if (trim_pos > prefix_start) {
+                        tok_text = seq.generated_text.substr(prefix_start, trim_pos - prefix_start);
+                    } else {
+                        tok_text.clear();
+                    }
+                }
+            }
+        }
+
         const bool hit_eos =
             real_model && cfg_.stop_on_eos && (next_tok == model_->config().eos_token_id);
-        const bool is_final = (seq.generated >= seq.req->max_new_tokens) || hit_eos;
+        const bool is_final = (seq.generated >= seq.req->max_new_tokens) || hit_eos || hit_stop;
         if (seq.req->on_token) {
-            seq.req->on_token(next_tok, detokenize_token(next_tok), is_final, "");
+            seq.req->on_token(next_tok, tok_text, is_final, "");
         }
 
         if (is_final) {
@@ -519,6 +466,250 @@ void ContinuousScheduler::execute_step(std::vector<ActiveSeq>& running,
             metrics_.request_latency_us.record_us(total_us);
         } else {
             still_running.push_back(std::move(seq));
+        }
+    };
+
+    // Partition running into prefill/recompute candidates and decode-ready candidates.
+    std::vector<ActiveSeq> prefill_list;
+    std::vector<ActiveSeq> decode_candidates;
+    prefill_list.reserve(running.size());
+    decode_candidates.reserve(running.size());
+    for (auto& seq : running) {
+        if (!seq.prefilled) {
+            prefill_list.push_back(std::move(seq));
+        } else {
+            decode_candidates.push_back(std::move(seq));
+        }
+    }
+    running.clear();
+
+    // -------------------------------------------------------------------------
+    // Pass A: Prefill & Recompute (supports optional chunked prefill so long
+    //         prompts do not starve active decodes).
+    // -------------------------------------------------------------------------
+    std::vector<float> single_logits;
+    if (real_model && !prefill_list.empty()) {
+        single_logits.resize(vocab_size);
+    }
+
+    for (auto& seq : prefill_list) {
+        if (token_budget == 0) {
+            still_running.push_back(std::move(seq));
+            continue;
+        }
+
+        if (!seq.generated_tokens.empty()) {
+            // Recompute KV state for prompt + already-KV'd generated tokens without re-emitting.
+            std::vector<std::int32_t> replay = seq.req->prompt_tokens;
+            if (seq.generated_tokens.size() > 1) {
+                replay.insert(replay.end(),
+                              seq.generated_tokens.begin(),
+                              seq.generated_tokens.end() - 1);
+            }
+            const std::size_t cached = kv_->ready_prefix_tokens(seq.req->request_id);
+            const std::size_t start_pos = std::min(cached, replay.size());
+            if (start_pos > 0) {
+                metrics_.prefix_skipped_tokens_total.add(start_pos);
+            }
+            const std::size_t to_compute = replay.size() - start_pos;
+            if (to_compute > 0) {
+                if (real_model) {
+                    model_->forward_batch(*kv_, seq.req->request_id,
+                                          replay.data() + start_pos, to_compute,
+                                          start_pos, true, nullptr);
+                } else {
+                    std::vector<float> dummy_logits;
+                    for (std::size_t p = start_pos; p < replay.size(); ++p) {
+                        compute_logits_synthetic(seq.req->request_id, replay[p], p, true, dummy_logits);
+                    }
+                }
+                kv_->mark_kv_ready(seq.req->request_id, replay.size());
+            }
+            token_budget = (token_budget > to_compute) ? (token_budget - to_compute) : 0;
+            seq.prefilled = true;
+            still_running.push_back(std::move(seq));
+            continue;
+        }
+
+        const auto& pt = seq.req->prompt_tokens;
+        const std::size_t n = pt.size();
+        if (!seq.prefill_started) {
+            const std::size_t cached = kv_->ready_prefix_tokens(seq.req->request_id);
+            const std::size_t start_pos = (cached >= n && n > 0) ? (n - 1) : cached;
+            seq.prefill_write_kv = (cached < n);
+            seq.prefill_pos = start_pos;
+            seq.prefill_started = true;
+            seq.req->cached_prompt_tokens = start_pos;
+            if (start_pos > 0) {
+                metrics_.prefix_skipped_tokens_total.add(start_pos);
+            }
+        }
+
+        const std::size_t rem = (n > seq.prefill_pos) ? (n - seq.prefill_pos) : 0;
+        std::size_t chunk = rem;
+        if (cfg_.prefill_chunk_size > 0 && chunk > cfg_.prefill_chunk_size) {
+            chunk = cfg_.prefill_chunk_size;
+        }
+        if (cfg_.prefill_chunk_size > 0 && chunk > token_budget) {
+            chunk = token_budget;
+        }
+        const bool final_chunk = (seq.prefill_pos + chunk >= n);
+
+        std::int32_t next_tok = 0;
+        if (real_model) {
+            model_->forward_batch(*kv_, seq.req->request_id,
+                                  pt.data() + seq.prefill_pos, chunk,
+                                  seq.prefill_pos, seq.prefill_write_kv,
+                                  final_chunk ? single_logits.data() : nullptr);
+            if (final_chunk) {
+                const auto seen = build_seen_tokens(seq);
+                next_tok = sample_next_token(single_logits.data(), vocab_size,
+                                             seq.req->sampling, seen, 0);
+            }
+        } else {
+            const auto seen = final_chunk ? build_seen_tokens(seq) : std::vector<std::int32_t>{};
+            std::vector<float> dummy_logits;
+            for (std::size_t p = seq.prefill_pos; p < seq.prefill_pos + chunk; ++p) {
+                if (final_chunk && p + 1 == n) {
+                    next_tok = sample_synthetic(seq.req->request_id, pt[p], p,
+                                                seq.prefill_write_kv, seq.req->sampling, seen, 0);
+                } else {
+                    compute_logits_synthetic(seq.req->request_id, pt[p], p,
+                                             seq.prefill_write_kv, dummy_logits);
+                }
+            }
+        }
+
+        seq.prefill_pos += chunk;
+        if (seq.prefill_write_kv) {
+            kv_->mark_kv_ready(seq.req->request_id, seq.prefill_pos);
+        }
+        token_budget = (token_budget > chunk) ? (token_budget - chunk) : 0;
+
+        if (!final_chunk) {
+            still_running.push_back(std::move(seq));
+            continue;
+        }
+
+        metrics_.prompt_tokens_total.add(n);
+        seq.prefilled = true;
+        seq.first_token_time = std::chrono::steady_clock::now();
+        seq.last_token_time = seq.first_token_time;
+        const auto ttft = static_cast<std::uint64_t>(
+            std::chrono::duration_cast<std::chrono::microseconds>(
+                seq.first_token_time - seq.arrival_time)
+                .count());
+        metrics_.ttft_us.record_us(ttft);
+
+        emit_token_and_update(seq, next_tok);
+    }
+
+    // -------------------------------------------------------------------------
+    // Pass B: Cross-Sequence Fused Batched Decode
+    //         Reserve KV slots (preempting LIFO victims if needed), then run
+    //         all active decodes through one batched forward pass so projections,
+    //         MLP, and LM head share weight reads across sequences.
+    // -------------------------------------------------------------------------
+    std::vector<ActiveSeq> decode_batch;
+    decode_batch.reserve(decode_candidates.size());
+
+    for (std::size_t idx = 0; idx < decode_candidates.size(); ++idx) {
+        auto& seq = decode_candidates[idx];
+        if (token_budget == 0) {
+            still_running.push_back(std::move(seq));
+            continue;
+        }
+        bool seq_failed = false;
+        while (!kv_->append_token(seq.req->request_id, seq.last_token)) {
+            if (decode_candidates.size() > idx + 1) {
+                ActiveSeq victim = std::move(decode_candidates.back());
+                decode_candidates.pop_back();
+                preempt_victim(std::move(victim));
+            } else if (!decode_batch.empty()) {
+                ActiveSeq victim = std::move(decode_batch.back());
+                decode_batch.pop_back();
+                preempt_victim(std::move(victim));
+            } else if (!still_running.empty()) {
+                ActiveSeq victim = std::move(still_running.back());
+                still_running.pop_back();
+                preempt_victim(std::move(victim));
+            } else {
+                if (seq.req->on_token) {
+                    seq.req->on_token(-1, "", true, "KV cache exhausted");
+                }
+                kv_->free_sequence(seq.req->request_id);
+                metrics_.requests_failed.add(1);
+                seq_failed = true;
+                break;
+            }
+        }
+        if (seq_failed) {
+            continue;
+        }
+        token_budget = (token_budget > 0) ? (token_budget - 1) : 0;
+        decode_batch.push_back(std::move(seq));
+    }
+
+    if (!decode_batch.empty()) {
+        if (real_model && cfg_.enable_batched_decode && decode_batch.size() > 1) {
+            const std::size_t B = decode_batch.size();
+            std::vector<DecodeSlot> slots(B);
+            for (std::size_t b = 0; b < B; ++b) {
+                const auto& seq = decode_batch[b];
+                slots[b].seq_id = seq.req->request_id;
+                slots[b].token = seq.last_token;
+                slots[b].pos = seq.req->prompt_tokens.size() + seq.generated - 1;
+                slots[b].write_kv = true;
+            }
+            std::vector<float> batch_logits(B * vocab_size);
+            model_->forward_decode_batch(*kv_, slots, batch_logits.data());
+
+            const auto now = std::chrono::steady_clock::now();
+            for (std::size_t b = 0; b < B; ++b) {
+                auto& seq = decode_batch[b];
+                kv_->mark_kv_ready(seq.req->request_id, slots[b].pos + 1);
+                const auto seen = build_seen_tokens(seq);
+                const std::int32_t next_tok = sample_next_token(
+                    batch_logits.data() + b * vocab_size, vocab_size,
+                    seq.req->sampling, seen, seq.generated);
+
+                const auto tpot = static_cast<std::uint64_t>(
+                    std::chrono::duration_cast<std::chrono::microseconds>(now - seq.last_token_time)
+                        .count());
+                seq.last_token_time = now;
+                metrics_.tpot_us.record_us(tpot);
+
+                emit_token_and_update(seq, next_tok);
+            }
+        } else {
+            if (real_model && single_logits.size() != vocab_size) {
+                single_logits.resize(vocab_size);
+            }
+            for (auto& seq : decode_batch) {
+                const std::size_t token_pos = seq.req->prompt_tokens.size() + seq.generated - 1;
+                const auto seen = build_seen_tokens(seq);
+                std::int32_t next_tok = 0;
+                if (real_model) {
+                    model_->forward_batch(*kv_, seq.req->request_id,
+                                          &seq.last_token, 1, token_pos,
+                                          true, single_logits.data());
+                    next_tok = sample_next_token(single_logits.data(), vocab_size,
+                                                 seq.req->sampling, seen, seq.generated);
+                } else {
+                    next_tok = sample_synthetic(seq.req->request_id, seq.last_token, token_pos,
+                                                true, seq.req->sampling, seen, seq.generated);
+                }
+                kv_->mark_kv_ready(seq.req->request_id, token_pos + 1);
+
+                const auto now = std::chrono::steady_clock::now();
+                const auto tpot = static_cast<std::uint64_t>(
+                    std::chrono::duration_cast<std::chrono::microseconds>(now - seq.last_token_time)
+                        .count());
+                seq.last_token_time = now;
+                metrics_.tpot_us.record_us(tpot);
+
+                emit_token_and_update(seq, next_tok);
+            }
         }
     }
 

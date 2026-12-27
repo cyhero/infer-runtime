@@ -670,6 +670,7 @@ void InferenceServer::dispatch_http_request(Connection& conn,
         std::size_t max_tokens = 8;
         std::string prompt;
         bool stream = false;
+        SamplingParams sampling{};
         if (!body.empty()) {
             const CompletionRequestJson parsed = parse_completion_json(body);
             if (!parsed.valid) {
@@ -698,6 +699,44 @@ void InferenceServer::dispatch_http_request(Connection& conn,
                     max_tokens = 1;
                 }
             }
+            auto bad_param = [&](const char* msg) {
+                const int fd = conn.fd;
+                conn.write_buf += build_http_response(
+                    400, "Bad Request", "application/json",
+                    std::string("{\"error\":\"") + msg + "\"}", false);
+                conn.close_after_write = true;
+                handle_write(fd);
+            };
+            if (parsed.has_temperature) {
+                if (!parsed.temperature_valid) { bad_param("temperature must be a finite number >= 0"); return; }
+                sampling.temperature = static_cast<float>(parsed.temperature);
+            }
+            if (parsed.has_top_k) {
+                if (!parsed.top_k_valid) { bad_param("top_k must be a non-negative integer"); return; }
+                sampling.top_k = static_cast<std::int32_t>(parsed.top_k);
+            }
+            if (parsed.has_top_p) {
+                if (!parsed.top_p_valid) { bad_param("top_p must be a finite number in (0, 1]"); return; }
+                sampling.top_p = static_cast<float>(parsed.top_p);
+            }
+            if (parsed.has_repetition_penalty) {
+                if (!parsed.repetition_penalty_valid) { bad_param("repetition_penalty must be a finite number > 0"); return; }
+                sampling.repetition_penalty = static_cast<float>(parsed.repetition_penalty);
+            }
+            if (parsed.has_seed) {
+                if (!parsed.seed_valid) { bad_param("seed must be a non-negative integer"); return; }
+                sampling.has_seed = true;
+                sampling.seed = parsed.seed;
+            }
+            if (parsed.has_stop) {
+                if (!parsed.stop_valid) { bad_param("stop must be a non-empty string or array of up to 16 non-empty strings (<=256 bytes)"); return; }
+                sampling.stop_sequences = parsed.stop_sequences;
+            }
+            std::string serr;
+            if (!validate_sampling_params(sampling, serr)) {
+                bad_param(serr.c_str());
+                return;
+            }
             prompt = parsed.prompt;
             stream = parsed.stream;
         }
@@ -709,6 +748,7 @@ void InferenceServer::dispatch_http_request(Connection& conn,
         req->prompt = prompt.empty() ? "infer runtime" : prompt;
         req->max_new_tokens = max_tokens;
         req->stream = stream;
+        req->sampling = sampling;
 
         const int fd = conn.fd;
         const bool keep_alive = conn.keep_alive;
@@ -763,12 +803,18 @@ void InferenceServer::dispatch_http_request(Connection& conn,
                     enqueue_write(fd, generation, resp, true, !keep_alive);
                     return;
                 }
-                if (!real_model && !text_acc->empty()) {
-                    text_acc->push_back(' ');
+                if (!text.empty()) {
+                    if (!real_model && !text_acc->empty()) {
+                        text_acc->push_back(' ');
+                    }
+                    *text_acc += text;
                 }
-                *text_acc += text;
                 ++(*tok_cnt);
                 if (is_final) {
+                    std::size_t trim_pos = 0;
+                    if (find_stop_sequence(*text_acc, req_raw->sampling.stop_sequences, trim_pos)) {
+                        text_acc->resize(trim_pos);
+                    }
                     const auto lat_us = std::chrono::duration_cast<std::chrono::microseconds>(
                                             std::chrono::steady_clock::now() - req_start)
                                             .count();

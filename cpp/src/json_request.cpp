@@ -1,5 +1,7 @@
 #include "infer/http_parser.hpp"
 
+#include <cmath>
+#include <cstdlib>
 #include <limits>
 
 namespace infer {
@@ -117,6 +119,18 @@ protected:
             }
         }
         return fail("unterminated string");
+    }
+
+    // Parses a JSON number and extracts its finite double value.
+    bool parse_number_double(double& out_val, bool& is_finite_ok) {
+        const std::size_t start = pos_;
+        if (!parse_number(nullptr, nullptr)) return false;
+        const std::string num_str(s_.substr(start, pos_ - start));
+        char* endptr = nullptr;
+        const double v = std::strtod(num_str.c_str(), &endptr);
+        is_finite_ok = (endptr == num_str.c_str() + num_str.size()) && std::isfinite(v);
+        out_val = v;
+        return true;
     }
 
     // Parses a number; records whether it is a non-negative integer and its value.
@@ -314,6 +328,115 @@ public:
                         pos_ += 5;
                     } else {
                         out_.stream = false;
+                        if (!parse_value(1)) return false;
+                    }
+                } else if (key == "temperature") {
+                    out_.has_temperature = true;
+                    out_.temperature_valid = false;
+                    if (pos_ < s_.size() && (s_[pos_] == '-' || is_digit(s_[pos_]))) {
+                        double v = 0.0;
+                        bool ok = false;
+                        if (!parse_number_double(v, ok)) return false;
+                        out_.temperature_valid = ok && v >= 0.0;
+                        out_.temperature = v;
+                    } else {
+                        if (!parse_value(1)) return false;
+                    }
+                } else if (key == "top_k") {
+                    out_.has_top_k = true;
+                    out_.top_k_valid = false;
+                    if (pos_ < s_.size() && (s_[pos_] == '-' || is_digit(s_[pos_]))) {
+                        bool is_uint = false;
+                        std::uint64_t v = 0;
+                        if (!parse_number(&is_uint, &v)) return false;
+                        out_.top_k_valid = is_uint && v <= static_cast<std::uint64_t>(std::numeric_limits<std::int32_t>::max());
+                        out_.top_k = v;
+                    } else {
+                        if (!parse_value(1)) return false;
+                    }
+                } else if (key == "top_p") {
+                    out_.has_top_p = true;
+                    out_.top_p_valid = false;
+                    if (pos_ < s_.size() && (s_[pos_] == '-' || is_digit(s_[pos_]))) {
+                        double v = 1.0;
+                        bool ok = false;
+                        if (!parse_number_double(v, ok)) return false;
+                        out_.top_p_valid = ok && v > 0.0 && v <= 1.0;
+                        out_.top_p = v;
+                    } else {
+                        if (!parse_value(1)) return false;
+                    }
+                } else if (key == "repetition_penalty") {
+                    out_.has_repetition_penalty = true;
+                    out_.repetition_penalty_valid = false;
+                    if (pos_ < s_.size() && (s_[pos_] == '-' || is_digit(s_[pos_]))) {
+                        double v = 1.0;
+                        bool ok = false;
+                        if (!parse_number_double(v, ok)) return false;
+                        out_.repetition_penalty_valid = ok && v > 0.0;
+                        out_.repetition_penalty = v;
+                    } else {
+                        if (!parse_value(1)) return false;
+                    }
+                } else if (key == "seed") {
+                    out_.has_seed = true;
+                    out_.seed_valid = false;
+                    if (pos_ < s_.size() && (s_[pos_] == '-' || is_digit(s_[pos_]))) {
+                        bool is_uint = false;
+                        std::uint64_t v = 0;
+                        if (!parse_number(&is_uint, &v)) return false;
+                        out_.seed_valid = is_uint;
+                        out_.seed = v;
+                    } else {
+                        if (!parse_value(1)) return false;
+                    }
+                } else if (key == "stop") {
+                    out_.has_stop = true;
+                    out_.stop_valid = false;
+                    out_.stop_sequences.clear();
+                    if (pos_ < s_.size() && s_[pos_] == '"') {
+                        std::string item;
+                        if (!parse_string(&item)) return false;
+                        if (!item.empty() && item.size() <= 256) {
+                            out_.stop_sequences.push_back(std::move(item));
+                            out_.stop_valid = true;
+                        }
+                    } else if (pos_ < s_.size() && s_[pos_] == '[') {
+                        ++pos_;
+                        skip_ws();
+                        bool all_ok = true;
+                        if (pos_ < s_.size() && s_[pos_] == ']') {
+                            ++pos_;
+                        } else {
+                            for (;;) {
+                                skip_ws();
+                                if (pos_ < s_.size() && s_[pos_] == '"') {
+                                    std::string item;
+                                    if (!parse_string(&item)) return false;
+                                    if (item.empty() || item.size() > 256 || out_.stop_sequences.size() >= 16) {
+                                        all_ok = false;
+                                    } else {
+                                        out_.stop_sequences.push_back(std::move(item));
+                                    }
+                                } else {
+                                    all_ok = false;
+                                    if (!parse_value(2)) return false;
+                                }
+                                skip_ws();
+                                if (pos_ >= s_.size()) return fail("unterminated stop array");
+                                if (s_[pos_] == ',') {
+                                    ++pos_;
+                                    continue;
+                                }
+                                if (s_[pos_] == ']') {
+                                    ++pos_;
+                                    break;
+                                }
+                                return fail("expected ',' or ']' in stop array");
+                            }
+                        }
+                        out_.stop_valid = all_ok;
+                    } else {
                         if (!parse_value(1)) return false;
                     }
                 } else {

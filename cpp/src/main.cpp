@@ -55,6 +55,10 @@ int main(int argc, char** argv) {
             cfg.scheduler.stop_on_eos = true;
         } else if (arg == "--no-prefix-cache") {
             cfg.scheduler.kv_config.enable_prefix_caching = false;
+        } else if (arg == "--no-batched-decode") {
+            cfg.scheduler.enable_batched_decode = false;
+        } else if (arg == "--prefill-chunk-size") {
+            cfg.scheduler.prefill_chunk_size = std::strtoull(next_val("--prefill-chunk-size").c_str(), nullptr, 10);
         } else if (arg == "--backend") {
             const std::string v = next_val("--backend");
             if (v == "epoll") {

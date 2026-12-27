@@ -2,6 +2,8 @@
 #include "infer/scheduler.hpp"
 #include "infer/tokenizer.hpp"
 
+#include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
@@ -278,6 +280,115 @@ int main(int argc, char** argv) {
         bool exact = (out_off == out_on);
         std::cout << "[EQUIVALENCE] cached_vs_uncached_exact_match=" << (exact ? "YES" : "NO") << "\n";
         return exact ? 0 : 2;
+    }
+
+
+    if (mode == "bench_batched_decode") {
+        const std::vector<std::string> base_prompts = {
+            "In computer science, a hash table is a data structure that",
+            "The Linux kernel scheduler manages CPU time slices across processes by",
+            "Modern C++20 lock-free programming relies on atomic memory ordering to",
+            "High-performance neural network inference engines optimize KV cache memory using",
+            "When designing a non-blocking network server with io_uring, submission queues",
+            "Grouped-query attention reduces memory bandwidth during autoregressive decoding by",
+            "Symmetric int8 quantization packs thirty-two floating-point weights with a shared",
+            "Cache-line alignment prevents false sharing between concurrent producer and consumer",
+        };
+
+        const std::size_t gen_toks = max_new_tokens;
+        const std::vector<std::size_t> concurrencies = {1, 2, 4, 8};
+        constexpr int kRounds = 3;
+
+        // Interleaved A/B runs (unbatched vs batched) at each concurrency level
+        std::cout << "=== Interleaved Batched Decode Benchmark (quant=" << quant_str
+                  << ", threads=" << threads << ", gen_tokens=" << gen_toks
+                  << ", rounds=" << kRounds << ") ===\n";
+
+        auto run_one = [&](bool batched, std::size_t conc, std::vector<std::vector<std::int32_t>>& outs) {
+            infer::SchedulerConfig scfg;
+            scfg.model_dir = model_dir;
+            scfg.quant_mode = qmode;
+            scfg.model_threads = threads;
+            scfg.max_batch_size = std::max<std::size_t>(16, conc);
+            scfg.max_tokens_per_step = 512;
+            scfg.enable_batched_decode = batched;
+            scfg.kv_config.num_blocks = 256;
+            scfg.kv_config.block_size_tokens = 16;
+            scfg.kv_config.enable_prefix_caching = false;
+
+            infer::ContinuousScheduler sched(scfg);
+            if (!sched.has_real_model()) {
+                std::cerr << "Failed to load model: " << sched.model_load_error() << "\n";
+                std::exit(1);
+            }
+            sched.start();
+
+            // Barrier so all concurrent requests enter the scheduler together
+            std::atomic<std::size_t> ready{0};
+            std::atomic<bool> go{false};
+            outs.resize(conc);
+            std::vector<std::thread> workers;
+            workers.reserve(conc);
+            for (std::size_t i = 0; i < conc; ++i) {
+                workers.emplace_back([&, i] {
+                    ready.fetch_add(1, std::memory_order_release);
+                    while (!go.load(std::memory_order_acquire)) {
+                        std::this_thread::yield();
+                    }
+                    auto r = sched.infer_sync(base_prompts[i % base_prompts.size()], gen_toks);
+                    outs[i] = r.output_tokens;
+                });
+            }
+            while (ready.load(std::memory_order_acquire) < conc) {
+                std::this_thread::yield();
+            }
+            const auto t0 = std::chrono::steady_clock::now();
+            go.store(true, std::memory_order_release);
+            for (auto& w : workers) w.join();
+            const double wall_s = std::chrono::duration<double>(
+                                      std::chrono::steady_clock::now() - t0)
+                                      .count();
+            const auto tpot = sched.metrics().tpot_us.snapshot();
+            sched.stop();
+            const double agg_tok_s = static_cast<double>(conc * gen_toks) / wall_s;
+            return std::pair<double, double>{agg_tok_s, tpot.mean_us / 1000.0};
+        };
+
+        auto median = [](std::vector<double> v) {
+            std::sort(v.begin(), v.end());
+            return v[v.size() / 2];
+        };
+
+        bool all_exact = true;
+        for (std::size_t c : concurrencies) {
+            std::vector<double> off_tps, on_tps, off_tpot, on_tpot;
+            for (int r = 0; r < kRounds; ++r) {
+                std::vector<std::vector<std::int32_t>> out_off, out_on;
+                if (r % 2 == 0) {
+                    auto [tps0, tp0] = run_one(false, c, out_off);
+                    auto [tps1, tp1] = run_one(true, c, out_on);
+                    off_tps.push_back(tps0); off_tpot.push_back(tp0);
+                    on_tps.push_back(tps1);  on_tpot.push_back(tp1);
+                } else {
+                    auto [tps1, tp1] = run_one(true, c, out_on);
+                    auto [tps0, tp0] = run_one(false, c, out_off);
+                    off_tps.push_back(tps0); off_tpot.push_back(tp0);
+                    on_tps.push_back(tps1);  on_tpot.push_back(tp1);
+                }
+                if (out_off != out_on) all_exact = false;
+            }
+            const double m_off_tps = median(off_tps);
+            const double m_on_tps = median(on_tps);
+            const double m_off_tpot = median(off_tpot);
+            const double m_on_tpot = median(on_tpot);
+            std::cout << "[c=" << c << "] unbatched_tok_s=" << std::fixed << std::setprecision(2) << m_off_tps
+                      << " batched_tok_s=" << m_on_tps
+                      << " speedup=" << std::setprecision(2) << (m_on_tps / m_off_tps) << "x"
+                      << " | unbatched_tpot_ms=" << m_off_tpot
+                      << " batched_tpot_ms=" << m_on_tpot << "\n";
+        }
+        std::cout << "[EQUIVALENCE] batched_vs_unbatched_exact=" << (all_exact ? "YES" : "NO") << "\n";
+        return all_exact ? 0 : 2;
     }
 
     return 0;

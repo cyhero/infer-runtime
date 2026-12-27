@@ -493,3 +493,48 @@ Measured via `./build-release/bench_real_model --mode bench_prefix --threads 8` 
 ### 4. Verification & Honest Limitations
 - **Verification**: Release (0 warnings under `-Wall -Wextra -Wpedantic`), **ASan+UBSan**, and **TSan** all pass 29/29 tests including `test_prefix_skipping_synthetic_equivalence` (partial hit, 100% full-prompt hit, 4-thread concurrency, eviction, Recompute & SwapOut preemption) and `test_real_model_smollm2_end_to_end` (auto-skips cleanly when weights are absent); `pybind11` module and `inferctl` (`go vet`, `go test -race`) pass.
 - **Current limitations**: CPU-only execution (no CUDA/GPU backend yet); greedy argmax decoding only (no temperature/top-p/top-k sampling yet); batched prefill GEMM operates within a single sequence rather than fusing decode steps across multiple concurrent sequences into a single batched GEMM.
+
+---
+
+## Phase 7: Cross-Sequence Batched Decode, Chunked Prefill & Reproducible Sampling (v0.7.0)
+
+Phase 7 fuses decode steps across concurrent real-model sequences into a single batched forward pass so projections, MLP, and LM head share weight reads across sequences, adds optional chunked prefill, and introduces full sampling controls with strict parameter validation.
+
+### 1. Cross-Sequence Batched Decode & Chunked Prefill
+- **Fused Batched Decode** (`LlamaModel::forward_decode_batch` in `cpp/src/llama_model.cpp`, wired into `ContinuousScheduler::execute_step`):
+  - All decode-ready sequences in a scheduler step execute Q/K/V/O projections, SwiGLU MLP, and LM head in a single batched `M = B` GEMM call, sharing weight reads across sequences while running per-sequence RoPE, KV writes, and parallel per-sequence GQA Paged Attention (`B × num_heads` work items).
+  - Upgraded `LlamaModel::linear_forward` to split output rows `N` across `--threads` for both `M == 1` and `M > 1`, keeping all cores utilized while reusing each loaded weight slice across all `B` tokens.
+  - Enabled by default (`--no-batched-decode` disables it for A/B comparison).
+- **Optional Chunked Prefill** (`--prefill-chunk-size <N>`): bounds the number of prompt tokens processed per scheduler step so long prompts interleave cleanly with active decodes.
+
+### 2. Sampling, Stop Sequences & Strict Validation
+- **Sampling Engine** (`cpp/include/infer/sampling.hpp`, `cpp/src/sampling.cpp`):
+  - Supports `temperature` (default `0.0` = greedy argmax), `top_k`, `top_p` (nucleus), `repetition_penalty` (CTRL/HF formulation), `stop` (string or array of up to 16 non-empty strings, max 256 bytes each), and per-request `seed`.
+  - **Preemption-reproducible seeded sampling**: derives each step's uniform draw deterministically from `SplitMix64(seed ^ SplitMix64(step_index))`, guaranteeing bit-for-bit identical sampled tokens across `Recompute` and `SwapOut` preemptions and independent of batching order.
+  - **Strict validation**: invalid types or out-of-range values (`temperature < 0`, `top_k < 0`, `top_p <= 0 || top_p > 1`, `repetition_penalty <= 0`, invalid `stop` or negative `seed`) are rejected by `parse_completion_json` / `validate_sampling_params` with HTTP `400 Bad Request`.
+
+### 3. Correctness & Interleaved Batched Decode Benchmarks (`SmolLM2-135M`, 8 threads)
+- **HF F32 Reference Agreement** (`scripts/verify_reference.py`): unchanged — 100% exact tokenizer match, `max_abs_err = 3.7e-5`, `min_cos = 0.99999988`, 96/96 exact greedy tokens, Gettysburg Address perplexity `9.7502` vs HF `9.7501`.
+- **Batched vs. Single-Sequence Equivalence**: 100% bit-for-bit identical greedy token IDs across all concurrency levels (`c = 1, 2, 4, 8`) in both F32 and Q8_0.
+
+Measured via `./build-release/bench_real_model --mode bench_batched_decode --threads 8 --max-new-tokens 16` (median of 3 interleaved A/B rounds per concurrency level):
+
+#### Q8_0 Mode (SmolLM2-135M, 8 threads)
+| Concurrency | Unbatched tok/s | Batched tok/s | Speedup | Unbatched Mean TPOT | Batched Mean TPOT | Exact Match |
+|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 81.06 | 89.09 | 1.10× | 11.01 ms | 10.08 ms | YES |
+| 2 | 80.86 | **122.16** | **1.51×** | 23.29 ms | **13.86 ms** (-40.5%) | YES |
+| 4 | 84.66 | **156.55** | **1.85×** | 44.24 ms | **21.93 ms** (-50.4%) | YES |
+| 8 | 96.97 | **178.56** | **1.84×** | 75.36 ms | **36.19 ms** (-52.0%) | YES |
+
+#### F32 Mode (SmolLM2-135M, 8 threads)
+| Concurrency | Unbatched tok/s | Batched tok/s | Speedup | Unbatched Mean TPOT | Batched Mean TPOT | Exact Match |
+|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 46.46 | 44.98 | 0.97× (-3.2%, noise) | 20.07 ms | 21.29 ms | YES |
+| 2 | 47.22 | **71.34** | **1.51×** | 40.45 ms | **25.50 ms** (-37.0%) | YES |
+| 4 | 52.52 | **123.17** | **2.35×** | 72.91 ms | **28.33 ms** (-61.1%) | YES |
+| 8 | 51.16 | **139.11** | **2.72×** | 150.74 ms | **47.54 ms** (-68.5%) | YES |
+
+### 4. Verification & Honest Limitations
+- **Verification**: Release (0 warnings), **ASan+UBSan**, and **TSan** all pass 33/33 C++20 tests (including `test_sampling_unit_and_validation`, `test_seeded_sampling_reproducible_across_preemption`, `test_chunked_prefill_and_http_validation`, and `test_real_model_batched_decode_and_sampling`); `pybind11` and `inferctl` (`go vet`, `go test -race`) pass.
+- **Limitations**: CPU-only execution; `forward_decode_batch` allocates per-call scratch vectors (allocation-free decode & kernel profiling are planned for Phase 8); prefill and decode batches are executed in separate passes within a step rather than fused into a single ragged prefill+decode GEMM; streaming SSE clients can still observe a partial prefix of a multi-token stop sequence emitted on an earlier token before the stop string completes.

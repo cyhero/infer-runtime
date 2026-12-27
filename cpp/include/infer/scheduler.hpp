@@ -5,6 +5,7 @@
 #include "infer/lockfree_queue.hpp"
 #include "infer/metrics.hpp"
 #include "infer/quant_kernels.hpp"
+#include "infer/sampling.hpp"
 #include "infer/tokenizer.hpp"
 
 #include <atomic>
@@ -42,6 +43,10 @@ struct SchedulerConfig {
     ModelQuantMode quant_mode = ModelQuantMode::F32;
     std::size_t model_threads = 4;
     bool stop_on_eos = false;
+
+    // Phase 7: cross-sequence fused batched decode & optional chunked prefill.
+    bool enable_batched_decode = true;
+    std::size_t prefill_chunk_size = 0;  // 0 = full uncached suffix per step; >0 = chunked prefill
 };
 
 struct InferenceRequest {
@@ -50,6 +55,7 @@ struct InferenceRequest {
     std::vector<std::int32_t> prompt_tokens;
     std::size_t max_new_tokens = 16;
     bool stream = false;
+    SamplingParams sampling{};
     std::size_t cached_prompt_tokens = 0;  // Populated by scheduler when prefix cache skips prefill
     // Called per generated token (token_id, token_text, is_final, error_msg).
     std::function<void(std::int32_t, const std::string&, bool, const std::string&)> on_token;
@@ -69,11 +75,11 @@ struct InferenceResult {
 
 // Iteration-Level Continuous Batching Scheduler:
 //   - Lock-free MPMC request ingress
-//   - Prefill + Decode interleaving within token budget
+//   - Cross-sequence fused batched decode (shared weight reads) + optional chunked prefill
 //   - Paged KV-Cache block reservation, RadixTree prefix reuse with true prefill
 //     recomputation skipping, and vLLM-style preemption (Recompute or SwapOut)
-//   - Supports both real Llama-architecture Safetensors models (F32/Q8_0) and
-//     deterministic synthetic Q8_0 benchmark mode.
+//   - Greedy (default) and reproducible seeded sampling (temperature, top-k, top-p,
+//     repetition penalty, stop sequences)
 class ContinuousScheduler {
 public:
     explicit ContinuousScheduler(const SchedulerConfig& cfg);
@@ -88,8 +94,11 @@ public:
     // Non-blocking enqueue onto lock-free MPMC ingress queue.
     bool submit(std::shared_ptr<InferenceRequest> req);
 
-    // Synchronous convenience wrapper for tests / Python bindings.
+    // Synchronous convenience wrappers for tests / Python bindings.
     InferenceResult infer_sync(const std::string& prompt, std::size_t max_new_tokens = 16);
+    InferenceResult infer_sync(const std::string& prompt,
+                               std::size_t max_new_tokens,
+                               const SamplingParams& sampling);
 
     // Tokenizes text using loaded BPE tokenizer (real model) or synthetic whitespace tokenizer.
     std::vector<std::int32_t> tokenize(const std::string& text) const;
@@ -117,9 +126,13 @@ private:
         std::chrono::steady_clock::time_point first_token_time;
         std::chrono::steady_clock::time_point last_token_time;
         bool prefilled = false;
+        bool prefill_started = false;
+        bool prefill_write_kv = true;
+        std::size_t prefill_pos = 0;
         std::size_t generated = 0;
         std::int32_t last_token = 0;
         std::vector<std::int32_t> generated_tokens;
+        std::string generated_text;
         bool kv_allocated = false;
         bool swapped_out = false;
         SwappedSequence swapped_kv;
@@ -129,10 +142,18 @@ private:
     void execute_step(std::vector<ActiveSeq>& running,
                       std::deque<ActiveSeq>& waiting,
                       std::size_t& swapped_blocks_used);
-    std::int32_t compute_next_token_synthetic(std::uint64_t seq_id,
-                                              std::int32_t input_token,
-                                              std::size_t token_pos,
-                                              bool write_kv);
+    void compute_logits_synthetic(std::uint64_t seq_id,
+                                  std::int32_t input_token,
+                                  std::size_t token_pos,
+                                  bool write_kv,
+                                  std::vector<float>& out_logits);
+    std::int32_t sample_synthetic(std::uint64_t seq_id,
+                                  std::int32_t input_token,
+                                  std::size_t token_pos,
+                                  bool write_kv,
+                                  const SamplingParams& sampling,
+                                  const std::vector<std::int32_t>& seen_tokens,
+                                  std::uint64_t step_index);
 
     SchedulerConfig cfg_;
     std::unique_ptr<LlamaModel> model_;

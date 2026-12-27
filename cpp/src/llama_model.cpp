@@ -451,34 +451,34 @@ void LlamaModel::linear_forward(const float* x,
         return;
     }
 
-    if (M == 1) {
-        // Split output rows N across threads (contiguous output slice y[n0..n1)).
-        pool_->parallel_run(N, [&](std::size_t tid, std::size_t nt) {
-            const std::size_t n0 = (N * tid) / nt;
-            const std::size_t n1 = (N * (tid + 1)) / nt;
-            if (n0 >= n1) return;
-            const std::size_t cn = n1 - n0;
+    // Split output rows N across all threads for both M == 1 and M > 1 so that
+    // every thread reads only 1/nt of weight matrix W and reuses each weight row
+    // across all M batch tokens via register-blocked GEMM.
+    pool_->parallel_run(N, [&](std::size_t tid, std::size_t nt) {
+        const std::size_t n0 = (N * tid) / nt;
+        const std::size_t n1 = (N * (tid + 1)) / nt;
+        if (n0 >= n1) return;
+        const std::size_t cn = n1 - n0;
+        if (M == 1) {
             if (quant_mode_ == ModelQuantMode::Q8_0) {
                 const std::size_t blocks_per_row = K / kQ8GroupSize;
                 gemm_q8_0(x, w.q8.data() + n0 * blocks_per_row, y + n0, 1, cn, K);
             } else {
                 gemm_f32(x, w.f32.data() + n0 * K, y + n0, 1, cn, K);
             }
-        });
-    } else {
-        // Split batch tokens M across threads (contiguous rows of x and y).
-        pool_->parallel_run(M, [&](std::size_t tid, std::size_t nt) {
-            const std::size_t m0 = (M * tid) / nt;
-            const std::size_t m1 = (M * (tid + 1)) / nt;
-            if (m0 >= m1) return;
-            const std::size_t cm = m1 - m0;
+        } else {
+            std::vector<float> tmp(M * cn);
             if (quant_mode_ == ModelQuantMode::Q8_0) {
-                gemm_q8_0(x + m0 * K, w.q8.data(), y + m0 * N, cm, N, K);
+                const std::size_t blocks_per_row = K / kQ8GroupSize;
+                gemm_q8_0(x, w.q8.data() + n0 * blocks_per_row, tmp.data(), M, cn, K);
             } else {
-                gemm_f32(x + m0 * K, w.f32.data(), y + m0 * N, cm, N, K);
+                gemm_f32(x, w.f32.data() + n0 * K, tmp.data(), M, cn, K);
             }
-        });
-    }
+            for (std::size_t m = 0; m < M; ++m) {
+                std::memcpy(y + m * N + n0, tmp.data() + m * cn, cn * sizeof(float));
+            }
+        }
+    });
 }
 
 void LlamaModel::apply_rope(float* vec, std::size_t num_heads, std::size_t pos) const noexcept {
@@ -621,6 +621,133 @@ void LlamaModel::forward_batch(PagedKVCache& kv,
         rms_norm_row(x.data() + (S - 1) * D, final_norm_.data(), xnorm.data(), D, cfg_.rms_norm_eps);
         linear_forward(xnorm.data(), lm_head_, out_last_logits, 1);
     }
+}
+
+
+void LlamaModel::forward_decode_batch(PagedKVCache& kv,
+                                      const std::vector<DecodeSlot>& slots,
+                                      float* out_logits) const {
+    if (!loaded_ || slots.empty() || !out_logits) {
+        return;
+    }
+
+    const std::size_t B = slots.size();
+    const std::size_t D = cfg_.hidden_size;
+    const std::size_t I = cfg_.intermediate_size;
+    const std::size_t V = cfg_.vocab_size;
+    const std::size_t H = cfg_.num_attention_heads;
+    const std::size_t KV_H = cfg_.num_key_value_heads;
+    const std::size_t HD = cfg_.head_dim;
+    const std::size_t Q_D = H * HD;
+    const std::size_t KV_D = KV_H * HD;
+    const std::size_t gqa_ratio = H / KV_H;
+
+    // Gather token embeddings into X[B, D].
+    std::vector<float> x(B * D);
+    for (std::size_t b = 0; b < B; ++b) {
+        const std::int32_t tok = slots[b].token;
+        const std::size_t tid =
+            (tok >= 0 && static_cast<std::size_t>(tok) < V)
+                ? static_cast<std::size_t>(tok)
+                : 0;
+        std::memcpy(x.data() + b * D, embed_tokens_.data() + tid * D, D * sizeof(float));
+    }
+
+    std::vector<float> xnorm(B * D);
+    std::vector<float> q(B * Q_D);
+    std::vector<float> k(B * KV_D);
+    std::vector<float> v(B * KV_D);
+    std::vector<float> attn_out(B * Q_D);
+    std::vector<float> o_proj_out(B * D);
+    std::vector<float> gate(B * I);
+    std::vector<float> up(B * I);
+    std::vector<float> down(B * D);
+
+    for (std::size_t l = 0; l < cfg_.num_hidden_layers; ++l) {
+        const auto& lw = layers_[l];
+
+        // 1. Pre-attention RMSNorm
+        for (std::size_t b = 0; b < B; ++b) {
+            rms_norm_row(x.data() + b * D, lw.input_layernorm.data(), xnorm.data() + b * D, D, cfg_.rms_norm_eps);
+        }
+
+        // 2. Fused cross-sequence Q, K, V projections (shared weight reads across all B sequences)
+        linear_forward(xnorm.data(), lw.q_proj, q.data(), B);
+        linear_forward(xnorm.data(), lw.k_proj, k.data(), B);
+        linear_forward(xnorm.data(), lw.v_proj, v.data(), B);
+
+        // 3. Per-sequence RoPE + KV write
+        for (std::size_t b = 0; b < B; ++b) {
+            const auto& slot = slots[b];
+            apply_rope(q.data() + b * Q_D, H, slot.pos);
+            apply_rope(k.data() + b * KV_D, KV_H, slot.pos);
+            if (slot.write_kv) {
+                for (std::size_t kvh = 0; kvh < KV_H; ++kvh) {
+                    kv.write_kv(slot.seq_id, slot.pos, l, kvh,
+                                k.data() + b * KV_D + kvh * HD,
+                                v.data() + b * KV_D + kvh * HD);
+                }
+            }
+        }
+
+        // 4. Per-sequence GQA Paged Scaled Dot-Product Attention (parallel across B * H)
+        const std::size_t total_heads = B * H;
+        if (num_threads_ > 1 && pool_ && total_heads >= 4) {
+            pool_->parallel_run(total_heads, [&](std::size_t tid, std::size_t nt) {
+                const std::size_t t0 = (total_heads * tid) / nt;
+                const std::size_t t1 = (total_heads * (tid + 1)) / nt;
+                for (std::size_t idx = t0; idx < t1; ++idx) {
+                    const std::size_t b = idx / H;
+                    const std::size_t h = idx % H;
+                    const std::size_t kvh = h / gqa_ratio;
+                    paged_attention_f32(q.data() + b * Q_D + h * HD,
+                                        kv, slots[b].seq_id, l, kvh,
+                                        attn_out.data() + b * Q_D + h * HD,
+                                        slots[b].pos + 1);
+                }
+            });
+        } else {
+            for (std::size_t b = 0; b < B; ++b) {
+                for (std::size_t h = 0; h < H; ++h) {
+                    const std::size_t kvh = h / gqa_ratio;
+                    paged_attention_f32(q.data() + b * Q_D + h * HD,
+                                        kv, slots[b].seq_id, l, kvh,
+                                        attn_out.data() + b * Q_D + h * HD,
+                                        slots[b].pos + 1);
+                }
+            }
+        }
+
+        // 5. Fused cross-sequence output projection + residual
+        linear_forward(attn_out.data(), lw.o_proj, o_proj_out.data(), B);
+        for (std::size_t i = 0; i < B * D; ++i) {
+            x[i] += o_proj_out[i];
+        }
+
+        // 6. Post-attention RMSNorm
+        for (std::size_t b = 0; b < B; ++b) {
+            rms_norm_row(x.data() + b * D, lw.post_attention_layernorm.data(), xnorm.data() + b * D, D, cfg_.rms_norm_eps);
+        }
+
+        // 7. Fused cross-sequence SwiGLU MLP
+        linear_forward(xnorm.data(), lw.gate_proj, gate.data(), B);
+        linear_forward(xnorm.data(), lw.up_proj, up.data(), B);
+        for (std::size_t i = 0; i < B * I; ++i) {
+            const float g = gate[i];
+            const float silu = g / (1.0f + std::exp(-g));
+            gate[i] = silu * up[i];
+        }
+        linear_forward(gate.data(), lw.down_proj, down.data(), B);
+        for (std::size_t i = 0; i < B * D; ++i) {
+            x[i] += down[i];
+        }
+    }
+
+    // 8. Final RMSNorm + Fused cross-sequence LM Head
+    for (std::size_t b = 0; b < B; ++b) {
+        rms_norm_row(x.data() + b * D, final_norm_.data(), xnorm.data() + b * D, D, cfg_.rms_norm_eps);
+    }
+    linear_forward(xnorm.data(), lm_head_, out_logits, B);
 }
 
 std::int32_t LlamaModel::argmax(const float* logits, std::size_t vocab_size) noexcept {

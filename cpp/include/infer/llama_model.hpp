@@ -16,6 +16,13 @@ enum class ModelQuantMode {
     Q8_0,  // Linear projection weights quantized to Q8_0 (32-element symmetric blocks)
 };
 
+struct DecodeSlot {
+    std::uint64_t seq_id = 0;
+    std::int32_t token = 0;
+    std::size_t pos = 0;
+    bool write_kv = true;
+};
+
 struct LlamaConfig {
     std::size_t vocab_size = 0;
     std::size_t hidden_size = 0;
@@ -65,6 +72,14 @@ public:
                        bool write_kv,
                        float* out_last_logits,
                        float* out_all_logits = nullptr) const;
+
+    // Fused cross-sequence batched decode forward pass.
+    // Shares weight reads for QKV/O projections, SwiGLU MLP, and LM head across all
+    // slots while executing per-sequence RoPE, KV writes, and GQA Paged Attention.
+    // out_logits must have space for slots.size() * config().vocab_size floats.
+    void forward_decode_batch(PagedKVCache& kv,
+                              const std::vector<DecodeSlot>& slots,
+                              float* out_logits) const;
 
     // Convenience: returns argmax token ID from logits[vocab_size].
     static std::int32_t argmax(const float* logits, std::size_t vocab_size) noexcept;
