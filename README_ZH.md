@@ -324,3 +324,65 @@ Release（`-O3 -march=native -Wall -Wextra -Wpedantic`）0 警告；Release、AS
 - `outliers`：Q8_0 cos = 0.999725（32.59 dB）| Q4_0 cos = 0.953348（10.30 dB）
 
 *关于困惑度（Perplexity）的说明*：由于本仓库不包含真实预训练大模型权重与评测语料，在随机合成权重上计算困惑度没有实际意义，因此未包含困惑度指标。
+
+
+---
+
+## Phase 5（v0.5.0）：端到端压测矩阵与流式 TTFT/TPOT 基准
+
+### `inferctl bench` 流式压测模式
+
+`inferctl bench -stream` 以 `"stream":true` 请求 `POST /v1/completions`，并在客户端解析 SSE token 事件：
+
+- **TTFT**：从发送请求前一刻到收到第一个 `data:` token 事件的时间。
+- **TPOT**：单个请求内（最后一个 token 事件时间 - 第一个 token 事件时间）/（token 数 - 1）。
+- `-bodies-file prompts.jsonl` 按轮询顺序发送逐行 JSON 请求体，下面的前缀缓存负载即通过它逐请求更换 prompt。
+- 未收到 `data: [DONE]` 就结束的流、包含错误事件的流、或非 200 状态码均计为错误。
+
+```bash
+./bin/inferctl bench -stream -url http://127.0.0.1:8080/v1/completions \
+  -body '{"prompt":"paged kv cache inference","max_tokens":32,"stream":true}' -c 8 -d 5s
+```
+
+### 复现压测矩阵
+
+```bash
+scripts/stress_matrix.sh
+# 可覆盖参数：BACKENDS="epoll io_uring" CONCURRENCIES="1 8 32 128" HITS="0 50 90" RUNS=5 DURATION=5s WARMUP=2s
+```
+
+脚本会构建 Release 服务端与 `inferctl`，用 `scripts/gen_prefix_prompts.py` 生成确定性负载（所选单词可精确映射到指定 token id），每个矩阵单元重启一次 `infer_server`，并输出 `bench/results/stress_raw.{csv,json}`、`bench/results/stress_summary.csv`、`bench/results/environment.txt` 与 [`docs/STRESS_REPORT.md`](./docs/STRESS_REPORT.md)。
+
+### 实测结果（每个单元 5 轮 × 5 s 取中位数）
+
+8 核 Intel Xeon 虚拟机，本机回环，128 token 提示词，每请求生成 32 token，SSE 流式，`--kv-blocks 512 --max-batch 16`。完整表格（含 P50/P95 与多轮波动）见压测报告。
+
+| 前缀负载（实测命中率） | 并发 | epoll QPS | io_uring QPS | epoll TTFT P99 (ms) | io_uring TTFT P99 (ms) | epoll TPOT P99 (ms) | io_uring TPOT P99 (ms) |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 0% (0.0%) | 1 | 1,363.5 | 1,426.3 | 0.77 | 0.71 | 0.009 | 0.009 |
+| 0% (0.0%) | 8 | 1,780.5 | 1,714.9 | 3.98 | 4.05 | 0.168 | 0.174 |
+| 0% (0.0%) | 32 | 1,894.3 | 1,947.5 | 14.93 | 13.70 | 0.356 | 0.330 |
+| 0% (0.0%) | 128 | 1,907.2 | 1,919.7 | 71.85 | 70.36 | 0.335 | 0.315 |
+| 50% (49.6-50.2%) | 1 | 1,403.5 | 1,337.1 | 0.76 | 0.80 | 0.009 | 0.009 |
+| 50% (49.6-50.2%) | 8 | 1,676.7 | 1,711.2 | 4.22 | 4.16 | 0.170 | 0.180 |
+| 50% (49.6-50.2%) | 32 | 1,945.7 | 1,927.5 | 12.76 | 13.61 | 0.311 | 0.331 |
+| 50% (49.6-50.2%) | 128 | 1,879.0 | 1,951.7 | 73.42 | 68.91 | 0.316 | 0.287 |
+| 90% (89.9-90.1%) | 1 | 1,348.6 | 1,391.2 | 0.75 | 0.80 | 0.010 | 0.010 |
+| 90% (89.9-90.1%) | 8 | 1,778.5 | 1,746.9 | 3.91 | 4.05 | 0.166 | 0.173 |
+| 90% (89.9-90.1%) | 32 | 1,986.7 | 1,935.8 | 11.92 | 13.29 | 0.282 | 0.326 |
+| 90% (89.9-90.1%) | 128 | 1,975.8 | 1,894.0 | 65.54 | 79.14 | 0.298 | 0.319 |
+
+全部 120 轮测量合计：1,043,551 个成功请求，客户端错误 0，服务端失败 0，KV 抢占 0。
+
+**客观解读**
+
+- 12 组对应单元中 io_uring / epoll 的 QPS 中位数比值为 0.95x–1.05x，处于实测多轮波动范围（2.5%–16.4%）之内。在该回环负载下两种后端没有稳定的快慢之分；负载主要由单调度线程上的 prefill/decode 计算决定。
+- 并发从 8 起吞吐饱和在约 1.9k–2.0k 请求/秒（约 6 万输出 token/秒）；继续提高并发主要因排队推高 TTFT（P99 在 c=1 约 0.7–0.8 ms，c=128 约 66–79 ms）。
+- 实测前缀缓存命中率从 0% 提升到约 90% 时，QPS 变化在 -2.5% 到 +4.9% 之间。前缀缓存复用的是 KV 块（内存），但每个提示词 token 仍会执行 prefill 计算，因此当前版本中命中前缀并不会减少 prefill 计算量。
+
+### 局限性
+
+- 单台 8 vCPU 虚拟机同时运行服务端与压测客户端，且仅测试本机回环 TCP。
+- 使用确定性的合成 Q8_0 权重与简单分词器：结果反映的是服务、调度与 KV 路径性能，而非真实模型或 GPU 性能。
+- SSE 流式响应在 `[DONE]` 后关闭连接，因此这些数据与上文基于 keep-alive 的非流式表格不能直接比较。
+- 本内核上 io_uring 与 SQPOLL 均可用；SQPOLL 未纳入 Phase 5 矩阵。

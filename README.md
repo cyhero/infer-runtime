@@ -152,8 +152,9 @@ sched.stop()
 
 - **v0.1.0**: C++20 core engine, `epoll` HTTP/SSE server, AVX2+FMA `Q8_0` & Paged Attention kernels, `pybind11` bindings, consolidated `inferctl` CLI.
 - **v0.2.0**: completion-based `io_uring` backend (`--backend epoll|io_uring`, optional `--sqpoll`, registered buffers, epoll fallback), Q8_0 4×4 register-blocked VNNI kernel, cache-line padding of scheduler atomics.
-- **Phase 3**: Red-Team vs Blue-Team adversarial hardening, HTTP/SSE fuzzing, and KV-Cache concurrency torture tests.
-- **Phase 4**: Zero-copy `mmap` GGUF/safetensors reader + RadixTree prefix cache.
+- **v0.3.0**: Red-Team vs Blue-Team adversarial hardening, HTTP/SSE fuzzing, and KV-Cache concurrency torture tests.
+- **v0.4.0**: Zero-copy `mmap` GGUF/safetensors reader, RadixTree prefix cache, preemption policies, Q4_0 accuracy harness.
+- **v0.5.0**: End-to-end stress matrix (`epoll` vs `io_uring`, concurrency 1/8/32/128, prefix-cache hit-rate sweep) with client-side TTFT/TPOT via `inferctl bench -stream`.
 
 ## License
 
@@ -382,3 +383,65 @@ Cumulative 4-layer Transformer block drift (`attn_qkv 256→768` → `attn_out 7
 - `outliers`: Q8_0 cos = 0.999725 (32.59 dB) | Q4_0 cos = 0.953348 (10.30 dB)
 
 *Note on perplexity*: Perplexity is intentionally omitted because this repository ships no pretrained LLM weights or evaluation corpus; computing perplexity on random synthetic weights would not be meaningful.
+
+
+---
+
+## Phase 5 (v0.5.0): End-to-End Stress Matrix, Streaming TTFT/TPOT Benchmarking
+
+### Streaming benchmark mode in `inferctl bench`
+
+`inferctl bench -stream` drives `POST /v1/completions` with `"stream":true` and parses the SSE token events on the client:
+
+- **TTFT**: time from just before the request is sent until the first `data:` token event arrives.
+- **TPOT**: per request, (last token event time - first token event time) / (tokens - 1).
+- `-bodies-file prompts.jsonl` sends newline-delimited request bodies round-robin, which is how the prefix-cache workloads below vary the prompt per request.
+- A stream that ends without `data: [DONE]`, carries an error event, or returns a non-200 status is counted as an error.
+
+```bash
+./bin/inferctl bench -stream -url http://127.0.0.1:8080/v1/completions \
+  -body '{"prompt":"paged kv cache inference","max_tokens":32,"stream":true}' -c 8 -d 5s
+```
+
+### Reproducing the stress matrix
+
+```bash
+scripts/stress_matrix.sh
+# overrides: BACKENDS="epoll io_uring" CONCURRENCIES="1 8 32 128" HITS="0 50 90" RUNS=5 DURATION=5s WARMUP=2s
+```
+
+The script builds the Release server and `inferctl`, generates deterministic workloads with `scripts/gen_prefix_prompts.py` (prompts are chosen so that each word maps to an exact token id), restarts `infer_server` for every matrix cell, and writes `bench/results/stress_raw.{csv,json}`, `bench/results/stress_summary.csv`, `bench/results/environment.txt` and [`docs/STRESS_REPORT.md`](./docs/STRESS_REPORT.md).
+
+### Results (median of 5 rounds x 5 s per cell)
+
+8-core Intel Xeon VM, loopback, 128-token prompts, 32 generated tokens, streaming SSE, `--kv-blocks 512 --max-batch 16`. Full tables, including P50/P95 and run-to-run spread, are in the stress report.
+
+| Prefix workload (measured hit rate) | Conc. | epoll QPS | io_uring QPS | epoll TTFT P99 (ms) | io_uring TTFT P99 (ms) | epoll TPOT P99 (ms) | io_uring TPOT P99 (ms) |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 0% (0.0%) | 1 | 1,363.5 | 1,426.3 | 0.77 | 0.71 | 0.009 | 0.009 |
+| 0% (0.0%) | 8 | 1,780.5 | 1,714.9 | 3.98 | 4.05 | 0.168 | 0.174 |
+| 0% (0.0%) | 32 | 1,894.3 | 1,947.5 | 14.93 | 13.70 | 0.356 | 0.330 |
+| 0% (0.0%) | 128 | 1,907.2 | 1,919.7 | 71.85 | 70.36 | 0.335 | 0.315 |
+| 50% (49.6-50.2%) | 1 | 1,403.5 | 1,337.1 | 0.76 | 0.80 | 0.009 | 0.009 |
+| 50% (49.6-50.2%) | 8 | 1,676.7 | 1,711.2 | 4.22 | 4.16 | 0.170 | 0.180 |
+| 50% (49.6-50.2%) | 32 | 1,945.7 | 1,927.5 | 12.76 | 13.61 | 0.311 | 0.331 |
+| 50% (49.6-50.2%) | 128 | 1,879.0 | 1,951.7 | 73.42 | 68.91 | 0.316 | 0.287 |
+| 90% (89.9-90.1%) | 1 | 1,348.6 | 1,391.2 | 0.75 | 0.80 | 0.010 | 0.010 |
+| 90% (89.9-90.1%) | 8 | 1,778.5 | 1,746.9 | 3.91 | 4.05 | 0.166 | 0.173 |
+| 90% (89.9-90.1%) | 32 | 1,986.7 | 1,935.8 | 11.92 | 13.29 | 0.282 | 0.326 |
+| 90% (89.9-90.1%) | 128 | 1,975.8 | 1,894.0 | 65.54 | 79.14 | 0.298 | 0.319 |
+
+Across all 120 measured rounds: 1,043,551 successful requests, 0 client errors, 0 server-side failures, 0 KV preemptions.
+
+**Reading the numbers honestly**
+
+- io_uring / epoll median QPS is between 0.95x and 1.05x across the 12 matched cells, within the measured run-to-run spread (2.5%-16.4%). Neither backend is consistently faster on this loopback workload, which is dominated by prefill/decode compute on the single scheduler thread.
+- Throughput saturates at roughly 1.9k-2.0k requests/s (about 60k output tokens/s) from concurrency 8 upward; higher concurrency mainly increases TTFT through queueing (P99 about 0.7-0.8 ms at c=1 vs 66-79 ms at c=128).
+- Raising the measured prefix-cache hit rate from 0% to about 90% changes QPS by -2.5% to +4.9%. The prefix cache reuses KV blocks, but prefill is still computed for every prompt token, so cached prefixes do not reduce prefill compute in this version.
+
+### Limitations
+
+- One 8-vCPU VM runs both the server and the load generator; loopback TCP only.
+- Synthetic deterministic Q8_0 weights and a simple word tokenizer: results describe the serving/scheduling/KV path, not real-model or GPU performance.
+- SSE streaming responses close the connection after `[DONE]`, so these numbers are not directly comparable with the keep-alive, non-streaming tables above.
+- io_uring and SQPOLL were both available on this kernel; SQPOLL is not part of the Phase 5 matrix.
