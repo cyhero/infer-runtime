@@ -49,7 +49,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     target_link_libraries(infer_server PRIVATE infer_server_lib)
 endif()
 
-add_executable(test_engine cpp/tests/test_engine.cpp cpp/tests/test_adversarial.cpp cpp/tests/test_model_loader.cpp)
+add_executable(test_engine cpp/tests/test_engine.cpp cpp/tests/test_adversarial.cpp cpp/tests/test_model_loader.cpp cpp/tests/test_phase4.cpp)
 target_compile_options(test_engine PRIVATE -Wall -Wextra -Wpedantic)
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     target_link_libraries(test_engine PRIVATE infer_server_lib)

@@ -174,6 +174,10 @@ public:
     ShardedCounter generated_tokens_total;
     ShardedCounter scheduler_steps_total;
     ShardedCounter preemptions_total;
+    ShardedCounter preemptions_recompute_total;
+    ShardedCounter preemptions_swap_total;
+    ShardedCounter swap_in_total;
+    ShardedCounter swap_out_blocks_total;
 
     LatencyHistogram ttft_us;
     LatencyHistogram tpot_us;

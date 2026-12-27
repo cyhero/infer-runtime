@@ -65,6 +65,92 @@ void dequantize_q8_0(const BlockQ8_0* src, float* dst, std::size_t n) noexcept {
     }
 }
 
+
+void quantize_q4_0(const float* src, BlockQ4_0* dst, std::size_t n) noexcept {
+    const std::size_t num_blocks = n / kQ4GroupSize;
+    for (std::size_t b = 0; b < num_blocks; ++b) {
+        const float* x = src + b * kQ4GroupSize;
+        float amax = 0.0f;
+        bool all_finite = true;
+        for (std::size_t i = 0; i < kQ4GroupSize; ++i) {
+            if (!std::isfinite(x[i])) {
+                all_finite = false;
+                continue;
+            }
+            const float v = std::fabs(x[i]);
+            if (v > amax) {
+                amax = v;
+            }
+        }
+        const float scale = amax / 7.0f;
+        const float inv_scale = (scale > 0.0f) ? (1.0f / scale) : 0.0f;
+        dst[b].scale = scale;
+        for (std::size_t i = 0; i < kQ4GroupSize / 2; ++i) {
+            float x0 = x[2 * i];
+            float x1 = x[2 * i + 1];
+            if (!all_finite) {
+                if (!std::isfinite(x0)) {
+                    x0 = std::isnan(x0) ? 0.0f : (std::signbit(x0) ? -amax : amax);
+                }
+                if (!std::isfinite(x1)) {
+                    x1 = std::isnan(x1) ? 0.0f : (std::signbit(x1) ? -amax : amax);
+                }
+            }
+            const float s0 = x0 * inv_scale;
+            const float s1 = x1 * inv_scale;
+            const int q0 = std::clamp(std::isfinite(s0) ? static_cast<int>(std::lrintf(s0)) : 0, -8, 7);
+            const int q1 = std::clamp(std::isfinite(s1) ? static_cast<int>(std::lrintf(s1)) : 0, -8, 7);
+            dst[b].qs[i] = static_cast<std::uint8_t>(((q0 + 8) & 0x0F) | (((q1 + 8) & 0x0F) << 4));
+        }
+    }
+}
+
+void dequantize_q4_0(const BlockQ4_0* src, float* dst, std::size_t n) noexcept {
+    const std::size_t num_blocks = n / kQ4GroupSize;
+    for (std::size_t b = 0; b < num_blocks; ++b) {
+        const float scale = src[b].scale;
+        float* y = dst + b * kQ4GroupSize;
+        for (std::size_t i = 0; i < kQ4GroupSize / 2; ++i) {
+            const std::uint8_t packed = src[b].qs[i];
+            const int q0 = static_cast<int>(packed & 0x0F) - 8;
+            const int q1 = static_cast<int>((packed >> 4) & 0x0F) - 8;
+            y[2 * i] = static_cast<float>(q0) * scale;
+            y[2 * i + 1] = static_cast<float>(q1) * scale;
+        }
+    }
+}
+
+void gemm_q4_0(const float* A,
+               const BlockQ4_0* B_q4,
+               float* C,
+               std::size_t M,
+               std::size_t N,
+               std::size_t K) noexcept {
+    const std::size_t blocks_per_row = K / kQ4GroupSize;
+    for (std::size_t i = 0; i < M; ++i) {
+        const float* a_row = A + i * K;
+        float* c_row = C + i * N;
+        for (std::size_t j = 0; j < N; ++j) {
+            const BlockQ4_0* b_row = B_q4 + j * blocks_per_row;
+            float acc = 0.0f;
+            for (std::size_t b = 0; b < blocks_per_row; ++b) {
+                const float* a_blk = a_row + b * kQ4GroupSize;
+                const float scale = b_row[b].scale;
+                float blk_sum = 0.0f;
+                for (std::size_t k = 0; k < kQ4GroupSize / 2; ++k) {
+                    const std::uint8_t packed = b_row[b].qs[k];
+                    const int q0 = static_cast<int>(packed & 0x0F) - 8;
+                    const int q1 = static_cast<int>((packed >> 4) & 0x0F) - 8;
+                    blk_sum += a_blk[2 * k] * static_cast<float>(q0) +
+                               a_blk[2 * k + 1] * static_cast<float>(q1);
+                }
+                acc += blk_sum * scale;
+            }
+            c_row[j] = acc;
+        }
+    }
+}
+
 QuantErrorMetrics compute_quant_error(const float* ref,
                                       const float* approx,
                                       std::size_t n) noexcept {
@@ -72,6 +158,7 @@ QuantErrorMetrics compute_quant_error(const float* ref,
     if (n == 0) {
         return m;
     }
+    double sum_abs_err = 0.0;
     double sum_sq_err = 0.0;
     double sum_sq_ref = 0.0;
     double sum_sq_app = 0.0;
@@ -83,11 +170,13 @@ QuantErrorMetrics compute_quant_error(const float* ref,
         if (err > m.max_abs_error) {
             m.max_abs_error = err;
         }
+        sum_abs_err += err;
         sum_sq_err += err * err;
         sum_sq_ref += r * r;
         sum_sq_app += a * a;
         dot += r * a;
     }
+    m.mean_abs_error = sum_abs_err / static_cast<double>(n);
     m.rmse = std::sqrt(sum_sq_err / static_cast<double>(n));
     const double denom = std::sqrt(sum_sq_ref * sum_sq_app);
     m.cosine_similarity = (denom > 0.0) ? (dot / denom) : 1.0;
@@ -393,7 +482,8 @@ bool paged_attention_f32(const float* query,
                          std::uint64_t seq_id,
                          std::size_t layer,
                          std::size_t head,
-                         float* out) noexcept {
+                         float* out,
+                         std::size_t causal_limit) noexcept {
     std::vector<std::uint32_t> block_table;
     std::size_t num_tokens = 0;
     if (!kv.get_block_table(seq_id, block_table, num_tokens) || num_tokens == 0) {
@@ -411,7 +501,7 @@ bool paged_attention_f32(const float* query,
     float running_max = -std::numeric_limits<float>::infinity();
     float running_sum = 0.0f;
 
-    std::size_t remaining = num_tokens;
+    std::size_t remaining = (causal_limit > 0 && causal_limit < num_tokens) ? causal_limit : num_tokens;
     for (std::uint32_t phys_id : block_table) {
         const std::size_t tokens_in_blk = std::min(bs, remaining);
         const float* k_base = kv.k_block_ptr(phys_id, layer, head);

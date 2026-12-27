@@ -73,9 +73,21 @@ PYBIND11_MODULE(infer_runtime, m) {
 
     py::class_<infer::QuantErrorMetrics>(m, "QuantErrorMetrics")
         .def_readonly("max_abs_error", &infer::QuantErrorMetrics::max_abs_error)
+        .def_readonly("mean_abs_error", &infer::QuantErrorMetrics::mean_abs_error)
         .def_readonly("rmse", &infer::QuantErrorMetrics::rmse)
         .def_readonly("cosine_similarity", &infer::QuantErrorMetrics::cosine_similarity)
         .def_readonly("sqnr_db", &infer::QuantErrorMetrics::sqnr_db);
+
+    m.def("quantize_q4_0_roundtrip", [](const std::vector<float>& x) {
+        if (x.size() % infer::kQ4GroupSize != 0) {
+            throw std::invalid_argument("Input length must be a multiple of 32");
+        }
+        std::vector<infer::BlockQ4_0> q(x.size() / infer::kQ4GroupSize);
+        std::vector<float> out(x.size());
+        infer::quantize_q4_0(x.data(), q.data(), x.size());
+        infer::dequantize_q4_0(q.data(), out.data(), x.size());
+        return py::make_tuple(out, infer::compute_quant_error(x.data(), out.data(), x.size()));
+    }, "Quantize FP32 list to Q4_0 and dequantize back, returning (dequantized, QuantErrorMetrics)");
 
     m.def("quantize_q8_0_roundtrip", [](const std::vector<float>& x) {
         if (x.size() % infer::kQ8GroupSize != 0) {

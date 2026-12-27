@@ -20,12 +20,19 @@
 
 namespace infer {
 
+enum class PreemptionPolicy {
+    Recompute,  // Free victim's KV blocks; recompute prompt + generated tokens on resume
+    SwapOut,    // Copy victim's KV blocks to host swap buffer; swap back in on resume
+};
+
 struct SchedulerConfig {
     std::size_t max_batch_size = 16;
     std::size_t max_tokens_per_step = 256;
     std::size_t hidden_dim = 64;   // Multiple of 32 (kQ8GroupSize)
     std::size_t vocab_size = 128;  // Multiple of 32
     std::size_t ingress_capacity = 1024;
+    PreemptionPolicy preemption_policy = PreemptionPolicy::Recompute;
+    std::size_t swap_space_blocks = 256;  // Max host swap blocks before falling back to recompute
     KVCacheConfig kv_config{};
 };
 
@@ -53,7 +60,8 @@ struct InferenceResult {
 // Iteration-Level Continuous Batching Scheduler:
 //   - Lock-free MPMC request ingress
 //   - Prefill + Decode interleaving within token budget
-//   - Paged KV-Cache block reservation, prefix reuse, and preemption on pressure
+//   - Paged KV-Cache block reservation, RadixTree prefix reuse, and vLLM-style
+//     preemption (Recompute or SwapOut to host buffer) under KV block pressure
 //   - Real Q8_0 quantized projection + Paged Scaled Dot-Product Attention per step
 class ContinuousScheduler {
 public:
@@ -93,11 +101,16 @@ private:
         bool prefilled = false;
         std::size_t generated = 0;
         std::int32_t last_token = 0;
+        std::vector<std::int32_t> generated_tokens;
         bool kv_allocated = false;
+        bool swapped_out = false;
+        SwappedSequence swapped_kv;
     };
 
     void run_loop();
-    void execute_step(std::vector<ActiveSeq>& running, std::deque<ActiveSeq>& waiting);
+    void execute_step(std::vector<ActiveSeq>& running,
+                      std::deque<ActiveSeq>& waiting,
+                      std::size_t& swapped_blocks_used);
     std::int32_t compute_next_token(std::uint64_t seq_id,
                                     std::int32_t input_token,
                                     std::size_t token_pos);
@@ -112,8 +125,7 @@ private:
     std::vector<BlockQ8_0> w_lm_q8_;     // [vocab_size, hidden_dim]
     std::vector<float> token_embed_;     // [vocab_size, hidden_dim]
 
-    // Each hot atomic lives on its own 64B cache line: `running_`/`active_sequences_`
-    // are written by the worker thread while ingress threads bump `next_req_id_`.
+    // Each hot atomic lives on its own 64B cache line.
     alignas(64) std::atomic<bool> running_{false};
     alignas(64) std::atomic<std::uint64_t> next_req_id_{1};
     alignas(64) std::atomic<std::size_t> active_sequences_{0};

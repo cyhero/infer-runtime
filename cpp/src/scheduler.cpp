@@ -214,7 +214,7 @@ std::int32_t ContinuousScheduler::compute_next_token(std::uint64_t seq_id,
     std::vector<float> attn_out(d, 0.0f);
     if (head_dim <= d) {
         kv_.write_kv(seq_id, token_pos, 0, 0, k, val);
-        paged_attention_f32(q, kv_, seq_id, 0, 0, attn_out.data());
+        paged_attention_f32(q, kv_, seq_id, 0, 0, attn_out.data(), token_pos + 1);
     }
 
     for (std::size_t i = 0; i < d; ++i) {
@@ -237,7 +237,8 @@ std::int32_t ContinuousScheduler::compute_next_token(std::uint64_t seq_id,
 }
 
 void ContinuousScheduler::execute_step(std::vector<ActiveSeq>& running,
-                                       std::deque<ActiveSeq>& waiting) {
+                                       std::deque<ActiveSeq>& waiting,
+                                       std::size_t& swapped_blocks_used) {
     std::shared_ptr<InferenceRequest> incoming;
     while (ingress_.try_pop(incoming)) {
         ActiveSeq seq;
@@ -248,8 +249,40 @@ void ContinuousScheduler::execute_step(std::vector<ActiveSeq>& running,
 
     while (!waiting.empty() && running.size() < cfg_.max_batch_size) {
         auto& next = waiting.front();
-        if (!kv_.allocate_sequence(next.req->request_id, next.req->prompt_tokens)) {
-            break;
+        if (next.swapped_out) {
+            if (!kv_.swap_in_sequence(next.req->request_id, next.swapped_kv)) {
+                break;
+            }
+            if (swapped_blocks_used >= next.swapped_kv.num_blocks) {
+                swapped_blocks_used -= next.swapped_kv.num_blocks;
+            } else {
+                swapped_blocks_used = 0;
+            }
+            next.swapped_kv = {};
+            next.swapped_out = false;
+            next.kv_allocated = true;
+            metrics_.swap_in_total.add(1);
+            running.push_back(std::move(next));
+            waiting.pop_front();
+            continue;
+        }
+
+        // Fresh prompt OR recompute after preemption.
+        if (next.generated_tokens.empty()) {
+            if (!kv_.allocate_sequence(next.req->request_id, next.req->prompt_tokens)) {
+                break;
+            }
+        } else {
+            // Recompute: restore prompt + already-KV'd generated tokens (all except last_token).
+            std::vector<std::int32_t> replay = next.req->prompt_tokens;
+            if (next.generated_tokens.size() > 1) {
+                replay.insert(replay.end(),
+                              next.generated_tokens.begin(),
+                              next.generated_tokens.end() - 1);
+            }
+            if (!kv_.allocate_sequence(next.req->request_id, replay)) {
+                break;
+            }
         }
         next.kv_allocated = true;
         running.push_back(std::move(next));
@@ -267,6 +300,34 @@ void ContinuousScheduler::execute_step(std::vector<ActiveSeq>& running,
     std::vector<ActiveSeq> still_running;
     still_running.reserve(running.size());
 
+    auto preempt_victim = [&](ActiveSeq victim) {
+        bool did_swap = false;
+        if (cfg_.preemption_policy == PreemptionPolicy::SwapOut && victim.kv_allocated) {
+            std::vector<std::uint32_t> bt;
+            std::size_t nt = 0;
+            if (kv_.get_block_table(victim.req->request_id, bt, nt) &&
+                swapped_blocks_used + bt.size() <= cfg_.swap_space_blocks &&
+                kv_.swap_out_sequence(victim.req->request_id, victim.swapped_kv)) {
+                victim.swapped_out = true;
+                victim.kv_allocated = false;
+                swapped_blocks_used += victim.swapped_kv.num_blocks;
+                metrics_.preemptions_swap_total.add(1);
+                metrics_.swap_out_blocks_total.add(victim.swapped_kv.num_blocks);
+                did_swap = true;
+            }
+        }
+        if (!did_swap) {
+            if (victim.kv_allocated) {
+                kv_.free_sequence(victim.req->request_id);
+            }
+            victim.kv_allocated = false;
+            victim.prefilled = false;
+            metrics_.preemptions_recompute_total.add(1);
+        }
+        metrics_.preemptions_total.add(1);
+        waiting.push_front(std::move(victim));
+    };
+
     for (std::size_t idx = 0; idx < running.size(); ++idx) {
         auto& seq = running[idx];
         if (token_budget == 0) {
@@ -278,6 +339,23 @@ void ContinuousScheduler::execute_step(std::vector<ActiveSeq>& running,
         bool seq_failed = false;
 
         if (!seq.prefilled) {
+            if (!seq.generated_tokens.empty()) {
+                // Recompute KV state for prompt + already-KV'd generated tokens without re-emitting.
+                std::vector<std::int32_t> replay = seq.req->prompt_tokens;
+                if (seq.generated_tokens.size() > 1) {
+                    replay.insert(replay.end(),
+                                  seq.generated_tokens.begin(),
+                                  seq.generated_tokens.end() - 1);
+                }
+                for (std::size_t p = 0; p < replay.size(); ++p) {
+                    (void)compute_next_token(seq.req->request_id, replay[p], p);
+                }
+                token_budget = (token_budget > replay.size()) ? (token_budget - replay.size()) : 0;
+                seq.prefilled = true;
+                still_running.push_back(std::move(seq));
+                continue;
+            }
+
             const auto& pt = seq.req->prompt_tokens;
             const std::size_t n = pt.size();
             for (std::size_t p = 0; p < n; ++p) {
@@ -295,15 +373,15 @@ void ContinuousScheduler::execute_step(std::vector<ActiveSeq>& running,
             metrics_.ttft_us.record_us(ttft);
         } else {
             while (!kv_.append_token(seq.req->request_id, seq.last_token)) {
-                if (!still_running.empty()) {
+                if (running.size() > idx + 1) {
+                    // LIFO victim from remaining sequences in this batch.
+                    ActiveSeq victim = std::move(running.back());
+                    running.pop_back();
+                    preempt_victim(std::move(victim));
+                } else if (!still_running.empty()) {
                     ActiveSeq victim = std::move(still_running.back());
                     still_running.pop_back();
-                    kv_.free_sequence(victim.req->request_id);
-                    victim.kv_allocated = false;
-                    victim.prefilled = false;
-                    victim.generated = 0;
-                    waiting.push_front(std::move(victim));
-                    metrics_.preemptions_total.add(1);
+                    preempt_victim(std::move(victim));
                 } else {
                     if (seq.req->on_token) {
                         seq.req->on_token(-1, "", true, "KV cache exhausted");
@@ -330,6 +408,7 @@ void ContinuousScheduler::execute_step(std::vector<ActiveSeq>& running,
         }
 
         seq.last_token = next_tok;
+        seq.generated_tokens.push_back(next_tok);
         ++seq.generated;
         metrics_.generated_tokens_total.add(1);
 
@@ -358,10 +437,11 @@ void ContinuousScheduler::execute_step(std::vector<ActiveSeq>& running,
 void ContinuousScheduler::run_loop() {
     std::vector<ActiveSeq> running;
     std::deque<ActiveSeq> waiting;
+    std::size_t swapped_blocks_used = 0;
 
     while (running_.load(std::memory_order_acquire) || !running.empty() || !waiting.empty() ||
            ingress_.size_approx() > 0) {
-        execute_step(running, waiting);
+        execute_step(running, waiting, swapped_blocks_used);
         if (running.empty() && waiting.empty() && ingress_.size_approx() == 0) {
             std::unique_lock<std::mutex> lock(wake_mu_);
             wake_cv_.wait_for(lock, std::chrono::milliseconds(2), [this] {
