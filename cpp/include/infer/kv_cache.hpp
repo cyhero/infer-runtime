@@ -18,6 +18,10 @@ struct KVCacheConfig {
     std::size_t num_kv_heads = 4;
     std::size_t head_dim = 64;
     bool enable_prefix_caching = true;
+    // Optional prefix-hash transform used to deterministically force hash
+    // collisions in adversarial tests (nullptr = identity). Lookups always
+    // compare the full prefix token content, so collisions never alias blocks.
+    std::uint64_t (*prefix_hash_hook)(std::uint64_t) = nullptr;
 };
 
 struct KVCacheStats {
@@ -30,6 +34,7 @@ struct KVCacheStats {
     std::uint64_t prefix_miss_blocks = 0;
     std::uint64_t cow_copies = 0;
     std::uint64_t lru_evictions = 0;
+    std::uint64_t prefix_hash_collisions = 0;  // hash matches rejected by content comparison
 };
 
 // vLLM-style Paged KV-Cache Block Manager backed by a 64B-aligned SlabPool.
@@ -94,6 +99,8 @@ private:
         bool in_prefix_cache = false;
         std::uint64_t content_hash = 0;
         bool in_lru = false;
+        // Full token prefix covered by this cached block (content verification).
+        std::vector<std::int32_t> prefix_tokens;
         std::list<std::uint32_t>::iterator lru_it;
     };
 
@@ -106,7 +113,11 @@ private:
     std::uint32_t acquire_physical_block_locked();
     void release_physical_block_locked(std::uint32_t phys_id);
     void remove_from_lru_locked(std::uint32_t phys_id);
-    void register_prefix_block_locked(std::uint32_t phys_id, std::uint64_t hash);
+    void register_prefix_block_locked(std::uint32_t phys_id,
+                                      std::uint64_t hash,
+                                      const std::int32_t* prefix,
+                                      std::size_t prefix_len);
+    [[nodiscard]] std::uint64_t prefix_key(std::uint64_t hash) const noexcept;
     std::size_t kv_floats_per_head_block() const noexcept {
         return cfg_.block_size_tokens * cfg_.head_dim;
     }
@@ -125,6 +136,7 @@ private:
     std::uint64_t prefix_miss_blocks_ = 0;
     std::uint64_t cow_copies_ = 0;
     std::uint64_t lru_evictions_ = 0;
+    std::uint64_t prefix_hash_collisions_ = 0;
 };
 
 }  // namespace infer

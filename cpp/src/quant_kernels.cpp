@@ -27,7 +27,12 @@ void quantize_q8_0(const float* src, BlockQ8_0* dst, std::size_t n) noexcept {
     for (std::size_t b = 0; b < num_blocks; ++b) {
         const float* x = src + b * kQ8GroupSize;
         float amax = 0.0f;
+        bool all_finite = true;
         for (std::size_t i = 0; i < kQ8GroupSize; ++i) {
+            if (!std::isfinite(x[i])) {
+                all_finite = false;
+                continue;  // NaN/Inf never participate in the scale
+            }
             const float v = std::fabs(x[i]);
             if (v > amax) {
                 amax = v;
@@ -37,7 +42,13 @@ void quantize_q8_0(const float* src, BlockQ8_0* dst, std::size_t n) noexcept {
         const float inv_scale = (scale > 0.0f) ? (1.0f / scale) : 0.0f;
         dst[b].scale = scale;
         for (std::size_t i = 0; i < kQ8GroupSize; ++i) {
-            const int q = static_cast<int>(std::lrintf(x[i] * inv_scale));
+            float xi = x[i];
+            if (!all_finite && !std::isfinite(xi)) {
+                // NaN -> 0; +/-Inf -> +/-max finite magnitude of the block (or 0 if none).
+                xi = std::isnan(xi) ? 0.0f : (std::signbit(xi) ? -amax : amax);
+            }
+            const float scaled = xi * inv_scale;
+            const int q = std::isfinite(scaled) ? static_cast<int>(std::lrintf(scaled)) : 0;
             dst[b].qs[i] = static_cast<std::int8_t>(std::clamp(q, -127, 127));
         }
     }

@@ -635,6 +635,9 @@ int main() {
     test_backend(infer::BackendKind::IoUring, true, "io_uring-sqpoll", false);
     test_backend(infer::BackendKind::IoUring, false, "epoll", true);
 #endif
+    extern int run_adversarial_tests();
+    g_failures += run_adversarial_tests();
+
     if (g_failures > 0) {
         std::cerr << "FAILED with " << g_failures << " assertion failure(s).\n";
         return 1;

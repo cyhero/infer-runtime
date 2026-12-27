@@ -1,6 +1,8 @@
 #include "infer/kv_cache.hpp"
 
+#include <algorithm>
 #include <cstring>
+#include <limits>
 #include <stdexcept>
 
 namespace infer {
@@ -32,6 +34,22 @@ PagedKVCache::PagedKVCache(const KVCacheConfig& cfg)
         cfg_.num_kv_heads == 0 || cfg_.head_dim == 0) {
         throw std::invalid_argument("PagedKVCache config dimensions must be non-zero");
     }
+    // Detect overflow of the per-block element count (the pool checks bytes).
+    std::size_t prod = 1;
+    for (std::size_t f : {cfg_.num_layers, cfg_.num_kv_heads, std::size_t{2}, cfg_.block_size_tokens,
+                          cfg_.head_dim}) {
+        if (f != 0 && prod > std::numeric_limits<std::size_t>::max() / f) {
+            throw std::invalid_argument("PagedKVCache block size overflows size_t");
+        }
+        prod *= f;
+    }
+    if (prod != floats_per_block_ && floats_per_block_ != prod) {
+        throw std::invalid_argument("PagedKVCache block size overflows size_t");
+    }
+}
+
+std::uint64_t PagedKVCache::prefix_key(std::uint64_t hash) const noexcept {
+    return cfg_.prefix_hash_hook ? cfg_.prefix_hash_hook(hash) : hash;
 }
 
 void PagedKVCache::remove_from_lru_locked(std::uint32_t phys_id) {
@@ -69,15 +87,27 @@ std::uint32_t PagedKVCache::acquire_physical_block_locked() {
     return idx;
 }
 
-void PagedKVCache::register_prefix_block_locked(std::uint32_t phys_id, std::uint64_t hash) {
+void PagedKVCache::register_prefix_block_locked(std::uint32_t phys_id,
+                                               std::uint64_t hash,
+                                               const std::int32_t* prefix,
+                                               std::size_t prefix_len) {
     if (!cfg_.enable_prefix_caching) {
         return;
     }
-    if (prefix_index_.find(hash) == prefix_index_.end()) {
-        prefix_index_.emplace(hash, phys_id);
+    const std::uint64_t key = prefix_key(hash);
+    auto it = prefix_index_.find(key);
+    if (it == prefix_index_.end()) {
+        prefix_index_.emplace(key, phys_id);
         meta_[phys_id].in_prefix_cache = true;
-        meta_[phys_id].content_hash = hash;
+        meta_[phys_id].content_hash = key;
+        meta_[phys_id].prefix_tokens.assign(prefix, prefix + prefix_len);
+        return;
     }
+    if (it->second == phys_id) {
+        return;
+    }
+    // Hash collision with different content: keep the incumbent cached block and
+    // leave this one uncached (it is freed normally when unreferenced).
 }
 
 void PagedKVCache::release_physical_block_locked(std::uint32_t phys_id) {
@@ -121,7 +151,19 @@ bool PagedKVCache::allocate_sequence(std::uint64_t seq_id,
 
         if (cfg_.enable_prefix_caching && is_full) {
             const std::uint64_t h = hash_block(parent_hash, prompt_tokens.data() + start, bs);
-            auto it = prefix_index_.find(h);
+            auto it = prefix_index_.find(prefix_key(h));
+            if (it != prefix_index_.end()) {
+                const std::uint32_t cand = it->second;
+                const auto& pm = meta_[cand].prefix_tokens;
+                const bool content_match =
+                    pm.size() == start + bs &&
+                    std::equal(pm.begin(), pm.end(), prompt_tokens.begin());
+                if (!content_match) {
+                    // Same hash bucket but different tokens: not a hit.
+                    it = prefix_index_.end();
+                    ++prefix_hash_collisions_;
+                }
+            }
             if (it != prefix_index_.end()) {
                 const std::uint32_t phys_id = it->second;
                 remove_from_lru_locked(phys_id);
@@ -140,7 +182,7 @@ bool PagedKVCache::allocate_sequence(std::uint64_t seq_id,
                 }
                 return false;
             }
-            register_prefix_block_locked(phys_id, h);
+            register_prefix_block_locked(phys_id, h, prompt_tokens.data(), start + bs);
             seq.blocks.push_back(phys_id);
             parent_hash = h;
             seq.last_full_block_hash = h;
@@ -202,7 +244,7 @@ bool PagedKVCache::append_token(std::uint64_t seq_id, std::int32_t token_id) {
         const std::size_t block_start = seq.tokens.size() - bs;
         const std::uint64_t h =
             hash_block(seq.last_full_block_hash, seq.tokens.data() + block_start, bs);
-        register_prefix_block_locked(seq.blocks.back(), h);
+        register_prefix_block_locked(seq.blocks.back(), h, seq.tokens.data(), seq.tokens.size());
         seq.last_full_block_hash = h;
     }
     return true;
@@ -245,29 +287,31 @@ bool PagedKVCache::write_kv(std::uint64_t seq_id,
     if (layer >= cfg_.num_layers || head >= cfg_.num_kv_heads || k_vec == nullptr || v_vec == nullptr) {
         return false;
     }
-    std::uint32_t phys_id = AlignedSlabPool::kInvalidBlock;
-    {
-        std::lock_guard<std::mutex> lock(mu_);
-        auto it = sequences_.find(seq_id);
-        if (it == sequences_.end() || token_pos >= it->second.tokens.size()) {
+    // Hold the lock across the copy: releasing it earlier would let another
+    // thread free the sequence and recycle the physical block before the write.
+    std::lock_guard<std::mutex> lock(mu_);
+    auto it = sequences_.find(seq_id);
+    if (it == sequences_.end() || token_pos >= it->second.tokens.size()) {
+        return false;
+    }
+    const std::size_t logical_idx = token_pos / cfg_.block_size_tokens;
+    if (logical_idx >= it->second.blocks.size()) {
+        return false;
+    }
+    std::uint32_t phys_id = it->second.blocks[logical_idx];
+    // Copy-on-write safety if writing into a shared block.
+    if (meta_[phys_id].ref_count > 1) {
+        const std::uint32_t copy_phys = acquire_physical_block_locked();
+        if (copy_phys == AlignedSlabPool::kInvalidBlock) {
             return false;
         }
-        const std::size_t logical_idx = token_pos / cfg_.block_size_tokens;
-        phys_id = it->second.blocks[logical_idx];
-        // Copy-on-write safety if writing into a shared block.
-        if (meta_[phys_id].ref_count > 1) {
-            const std::uint32_t copy_phys = acquire_physical_block_locked();
-            if (copy_phys == AlignedSlabPool::kInvalidBlock) {
-                return false;
-            }
-            std::memcpy(pool_.block_ptr(copy_phys),
-                        pool_.block_ptr(phys_id),
-                        floats_per_block_ * sizeof(float));
-            release_physical_block_locked(phys_id);
-            it->second.blocks[logical_idx] = copy_phys;
-            phys_id = copy_phys;
-            ++cow_copies_;
-        }
+        std::memcpy(pool_.block_ptr(copy_phys),
+                    pool_.block_ptr(phys_id),
+                    floats_per_block_ * sizeof(float));
+        release_physical_block_locked(phys_id);
+        it->second.blocks[logical_idx] = copy_phys;
+        phys_id = copy_phys;
+        ++cow_copies_;
     }
     const std::size_t slot = token_pos % cfg_.block_size_tokens;
     float* k_dst = k_block_ptr(phys_id, layer, head) + slot * cfg_.head_dim;
@@ -325,6 +369,7 @@ KVCacheStats PagedKVCache::stats() const noexcept {
     s.prefix_miss_blocks = prefix_miss_blocks_;
     s.cow_copies = cow_copies_;
     s.lru_evictions = lru_evictions_;
+    s.prefix_hash_collisions = prefix_hash_collisions_;
     return s;
 }
 

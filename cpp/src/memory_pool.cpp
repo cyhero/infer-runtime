@@ -2,11 +2,16 @@
 
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <stdexcept>
 
 namespace infer {
 
 std::size_t AlignedSlabPool::align_up(std::size_t value, std::size_t alignment) noexcept {
+    // Saturates instead of wrapping on overflow (callers validate sizes first).
+    if (value > std::numeric_limits<std::size_t>::max() - (alignment - 1)) {
+        return std::numeric_limits<std::size_t>::max() & ~(alignment - 1);
+    }
     return (value + alignment - 1) & ~(alignment - 1);
 }
 
@@ -27,7 +32,16 @@ AlignedSlabPool::AlignedSlabPool(std::size_t num_blocks,
         throw std::invalid_argument("AlignedSlabPool alignment must be a power of two >= sizeof(void*)");
     }
 
+    if (num_blocks_ >= AlignedSlabPool::kInvalidBlock) {
+        throw std::invalid_argument("AlignedSlabPool block count exceeds 32-bit index range");
+    }
+    if (requested_block_size_ > std::numeric_limits<std::size_t>::max() - alignment_bytes_) {
+        throw std::invalid_argument("AlignedSlabPool block size overflow");
+    }
     stride_bytes_ = align_up(requested_block_size_, alignment_bytes_);
+    if (stride_bytes_ == 0 || num_blocks_ > (std::numeric_limits<std::size_t>::max() - alignment_bytes_) / stride_bytes_) {
+        throw std::invalid_argument("AlignedSlabPool total size overflow");
+    }
     total_bytes_ = align_up(num_blocks_ * stride_bytes_, alignment_bytes_);
 
     void* raw = nullptr;
