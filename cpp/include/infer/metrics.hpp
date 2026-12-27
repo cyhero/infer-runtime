@@ -239,7 +239,11 @@ public:
             << ",\"p95\":" << req_lat.p95_us
             << ",\"p99\":" << req_lat.p99_us
             << ",\"ttft_p99\":" << ttft.p99_us
-            << ",\"tpot_p99\":" << tpot.p99_us << "}}";
+            << ",\"tpot_p99\":" << tpot.p99_us << "}"
+            << ",\"ttft_us\":{\"count\":" << ttft.count << ",\"p50\":" << ttft.p50_us
+            << ",\"p95\":" << ttft.p95_us << ",\"p99\":" << ttft.p99_us << "}"
+            << ",\"tpot_us\":{\"count\":" << tpot.count << ",\"p50\":" << tpot.p50_us
+            << ",\"p95\":" << tpot.p95_us << ",\"p99\":" << tpot.p99_us << "}}";
         return oss.str();
     }
 };

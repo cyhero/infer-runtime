@@ -2,6 +2,7 @@
 
 #include <arpa/inet.h>
 #include <cerrno>
+#include <csignal>
 #include <cstring>
 #include <fcntl.h>
 #include <iostream>
@@ -178,31 +179,14 @@ private:
 
 }  // namespace
 
-InferenceServer::InferenceServer(const ServerConfig& cfg)
-    : cfg_(cfg), scheduler_(cfg.scheduler) {}
-
-InferenceServer::~InferenceServer() {
-    stop();
-    if (listen_fd_ >= 0) {
-        ::close(listen_fd_);
-        listen_fd_ = -1;
-    }
-    if (wakeup_fd_ >= 0) {
-        ::close(wakeup_fd_);
-        wakeup_fd_ = -1;
-    }
-}
 
 bool InferenceServer::start() {
 #if !defined(__linux__)
     return false;
 #else
-    auto ep = std::make_unique<EpollBackend>();
-    if (!ep->valid()) {
-        return false;
-    }
-    backend_ = std::move(ep);
-
+    // Writing to a socket whose peer has closed raises SIGPIPE; the io_uring
+    // WRITE_FIXED path cannot pass MSG_NOSIGNAL, so ignore it process-wide.
+    std::signal(SIGPIPE, SIG_IGN);
     listen_fd_ = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
     if (listen_fd_ < 0) {
         return false;
@@ -240,6 +224,27 @@ bool InferenceServer::start() {
         return false;
     }
 
+    if (cfg_.backend == BackendKind::IoUring) {
+        if (start_uring()) {
+            use_uring_ = true;
+            start_time_ = std::chrono::steady_clock::now();
+            scheduler_.start();
+            running_.store(true, std::memory_order_release);
+            return true;
+        }
+        // start_uring() records the failure reason in backend_detail_.
+        std::cerr << "[infer_server] io_uring backend unavailable (" << backend_detail_
+                  << "); falling back to epoll\n";
+        backend_detail_ = "epoll (fallback: " + backend_detail_ + ")";
+    } else {
+        backend_detail_ = "epoll";
+    }
+
+    auto ep = std::make_unique<EpollBackend>();
+    if (!ep->valid()) {
+        return false;
+    }
+    backend_ = std::move(ep);
     if (!backend_->add_fd(listen_fd_, EPOLLIN) || !backend_->add_fd(wakeup_fd_, EPOLLIN)) {
         return false;
     }
@@ -269,6 +274,10 @@ void InferenceServer::wakeup_loop() {
 
 void InferenceServer::serve_forever() {
 #if defined(__linux__)
+    if (use_uring_) {
+        serve_uring();
+        return;
+    }
     std::vector<EventLoopBackend::Event> events;
     while (running_.load(std::memory_order_acquire)) {
         const int n = backend_->wait(events, 50);
@@ -332,6 +341,7 @@ void InferenceServer::accept_connections() {
         ::setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
         Connection c;
         c.fd = cfd;
+        c.generation = next_conn_generation_++;
         conns_.emplace(cfd, std::move(c));
         backend_->add_fd(cfd, EPOLLIN);
     }
@@ -343,15 +353,21 @@ void InferenceServer::close_connection(int fd) {
     if (it == conns_.end()) {
         return;
     }
+#if defined(__linux__)
+    if (use_uring_) {
+        uring_close_connection(fd);
+        return;
+    }
+#endif
     backend_->del_fd(fd);
     ::close(fd);
     conns_.erase(it);
 }
 
-void InferenceServer::enqueue_write(int fd, std::string data, bool finish_request, bool close_after) {
+void InferenceServer::enqueue_write(int fd, std::uint64_t generation, std::string data, bool finish_request, bool close_after) {
     {
         std::lock_guard<std::mutex> lock(pending_mu_);
-        pending_writes_.push_back(PendingWrite{fd, std::move(data), finish_request, close_after});
+        pending_writes_.push_back(PendingWrite{fd, std::move(data), finish_request, close_after, generation});
     }
     wakeup_loop();
 }
@@ -372,6 +388,11 @@ void InferenceServer::drain_pending_writes() {
             continue;
         }
         auto& conn = it->second;
+        if (conn.generation != pw.generation) {
+            // The original client disconnected and the fd number was reused by a
+            // new connection; drop the stale completion instead of corrupting it.
+            continue;
+        }
         conn.write_buf += pw.payload;
         if (pw.finish_request) {
             conn.in_flight = false;
@@ -387,6 +408,10 @@ void InferenceServer::drain_pending_writes() {
 
 void InferenceServer::handle_write(int fd) {
 #if defined(__linux__)
+    if (use_uring_) {
+        uring_flush_writes(fd);
+        return;
+    }
     auto it = conns_.find(fd);
     if (it == conns_.end()) {
         return;
@@ -427,7 +452,7 @@ std::string InferenceServer::build_http_response(int status,
         << "Content-Type: " << content_type << "\r\n"
         << "Content-Length: " << body.size() << "\r\n"
         << "Connection: " << (keep_alive ? "keep-alive" : "close") << "\r\n"
-        << "X-Infer-Engine: infer-runtime/0.1.0\r\n\r\n"
+        << "X-Infer-Engine: infer-runtime/0.2.0\r\n\r\n"
         << body;
     return oss.str();
 }
@@ -464,6 +489,15 @@ void InferenceServer::handle_read(int fd) {
         }
     }
 
+    process_read_buffer(fd);
+}
+
+void InferenceServer::process_read_buffer(int fd) {
+    auto it = conns_.find(fd);
+    if (it == conns_.end()) {
+        return;
+    }
+    auto& conn = it->second;
     if (conn.in_flight) {
         return;
     }
@@ -587,6 +621,7 @@ void InferenceServer::dispatch_http_request(Connection& conn,
 
         const int fd = conn.fd;
         const bool keep_alive = conn.keep_alive;
+        const std::uint64_t generation = conn.generation;
         conn.in_flight = true;
 
         if (stream) {
@@ -599,12 +634,12 @@ void InferenceServer::dispatch_http_request(Connection& conn,
             conn.sse_started = true;
             handle_write(fd);
 
-            req->on_token = [this, fd](std::int32_t tok,
+            req->on_token = [this, fd, generation](std::int32_t tok,
                                        const std::string& text,
                                        bool is_final,
                                        const std::string& err) {
                 if (!err.empty()) {
-                    enqueue_write(fd,
+                    enqueue_write(fd, generation,
                                   "data: {\"error\":\"" + json_escape(err) + "\"}\n\ndata: [DONE]\n\n",
                                   true, true);
                     return;
@@ -615,7 +650,7 @@ void InferenceServer::dispatch_http_request(Connection& conn,
                 if (is_final) {
                     ev << "data: [DONE]\n\n";
                 }
-                enqueue_write(fd, ev.str(), is_final, is_final);
+                enqueue_write(fd, generation, ev.str(), is_final, is_final);
             };
         } else {
             auto text_acc = std::make_shared<std::string>();
@@ -623,7 +658,7 @@ void InferenceServer::dispatch_http_request(Connection& conn,
             const auto req_start = std::chrono::steady_clock::now();
             const std::size_t prompt_toks = scheduler_.tokenize(req->prompt).size();
 
-            req->on_token = [this, fd, keep_alive, text_acc, tok_cnt, req_start, prompt_toks](
+            req->on_token = [this, fd, generation, keep_alive, text_acc, tok_cnt, req_start, prompt_toks](
                                 std::int32_t /*tok*/,
                                 const std::string& text,
                                 bool is_final,
@@ -632,7 +667,7 @@ void InferenceServer::dispatch_http_request(Connection& conn,
                     const std::string resp = build_http_response(
                         503, "Service Unavailable", "application/json",
                         "{\"error\":\"" + json_escape(err) + "\"}", keep_alive);
-                    enqueue_write(fd, resp, true, !keep_alive);
+                    enqueue_write(fd, generation, resp, true, !keep_alive);
                     return;
                 }
                 if (!text_acc->empty()) {
@@ -656,7 +691,7 @@ void InferenceServer::dispatch_http_request(Connection& conn,
                     }
                     const std::string resp =
                         build_http_response(200, "OK", "application/json", j.str(), keep_alive);
-                    enqueue_write(fd, resp, true, !keep_alive);
+                    enqueue_write(fd, generation, resp, true, !keep_alive);
                 }
             };
         }

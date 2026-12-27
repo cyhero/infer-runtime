@@ -9,8 +9,11 @@
 #include <arpa/inet.h>
 #include <sys/socket.h>
 #include <unistd.h>
+#include <sys/time.h>
+#include <cerrno>
 #endif
 
+#include <array>
 #include <atomic>
 #include <cmath>
 #include <cstdint>
@@ -19,6 +22,8 @@
 #include <random>
 #include <string>
 #include <thread>
+#include <cstdlib>
+#include <algorithm>
 #include <vector>
 
 namespace {
@@ -311,6 +316,40 @@ void test_metrics_and_scheduler() {
               << sched.kv_cache().stats().prefix_hit_blocks << ")\n";
 }
 
+
+void test_q8_gemm_tail_tiles_match_reference() {
+    // Shapes that exercise 4x4 tiles plus M%4 / N%4 tails and the M=1 decode path.
+    std::mt19937 rng(7);
+    std::normal_distribution<float> dist(0.0f, 1.0f);
+    const std::vector<std::array<std::size_t, 3>> shapes = {{1, 128, 64}, {1, 131, 64}, {3, 7, 96},
+                                                           {5, 13, 256}, {6, 33, 128}, {17, 65, 64}};
+    for (const auto& sh : shapes) {
+        const std::size_t M = sh[0], N = sh[1], K = sh[2];
+        std::vector<float> A(M * K), B(N * K), C(M * N);
+        for (float& x : A) x = dist(rng);
+        for (float& x : B) x = dist(rng);
+        std::vector<infer::BlockQ8_0> A_q8(M * K / infer::kQ8GroupSize), B_q8(N * K / infer::kQ8GroupSize);
+        infer::quantize_q8_0(A.data(), A_q8.data(), M * K);
+        infer::quantize_q8_0(B.data(), B_q8.data(), N * K);
+        std::vector<float> A_deq(M * K), B_deq(N * K);
+        infer::dequantize_q8_0(A_q8.data(), A_deq.data(), M * K);
+        infer::dequantize_q8_0(B_q8.data(), B_deq.data(), N * K);
+        infer::gemm_q8_0(A.data(), B_q8.data(), C.data(), M, N, K);
+        double max_err = 0.0;
+        for (std::size_t m = 0; m < M; ++m) {
+            for (std::size_t n = 0; n < N; ++n) {
+                double ref = 0.0;
+                for (std::size_t k = 0; k < K; ++k) {
+                    ref += static_cast<double>(A_deq[m * K + k]) * static_cast<double>(B_deq[n * K + k]);
+                }
+                max_err = std::max(max_err, std::fabs(ref - static_cast<double>(C[m * N + n])));
+            }
+        }
+        CHECK(max_err < 1e-2);
+    }
+    std::cout << "[PASS] test_q8_gemm_tail_tiles_match_reference (kernel=" << infer::q8_kernel_isa() << ")\n";
+}
+
 #if defined(__linux__)
 std::string http_exchange(std::uint16_t port, const std::string& raw_req) {
     int fd = ::socket(AF_INET, SOCK_STREAM, 0);
@@ -323,11 +362,12 @@ std::string http_exchange(std::uint16_t port, const std::string& raw_req) {
         ::close(fd);
         return "";
     }
-    ::send(fd, raw_req.data(), raw_req.size(), 0);
+    ::send(fd, raw_req.data(), raw_req.size(), MSG_NOSIGNAL);
     std::string resp;
     char buf[4096];
     for (;;) {
         ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
+        if (n < 0 && errno == EINTR) continue;  // interrupted by a signal: retry
         if (n <= 0) break;
         resp.append(buf, static_cast<std::size_t>(n));
     }
@@ -378,6 +418,205 @@ void test_linux_epoll_server() {
     srv_thread.join();
     std::cout << "[PASS] test_linux_epoll_server (port=" << port << ")\n";
 }
+
+// Reads one HTTP response (headers + Content-Length body, or SSE until [DONE]
+// or EOF) from a keep-alive capable socket, buffering surplus bytes in `pending`.
+std::string read_http_response(int fd, std::string& pending) {
+    char buf[4096];
+    for (;;) {
+        const auto hdr_end = pending.find("\r\n\r\n");
+        if (hdr_end != std::string::npos) {
+            const std::string headers = pending.substr(0, hdr_end);
+            if (headers.find("text/event-stream") != std::string::npos) {
+                while (pending.find("data: [DONE]") == std::string::npos) {
+                    const ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
+                    if (n <= 0) break;
+                    pending.append(buf, static_cast<std::size_t>(n));
+                }
+                std::string out = pending;
+                pending.clear();
+                return out;
+            }
+            std::size_t clen = 0;
+            const auto cl = headers.find("Content-Length:");
+            if (cl != std::string::npos) {
+                clen = static_cast<std::size_t>(std::strtoull(headers.c_str() + cl + 15, nullptr, 10));
+            }
+            const std::size_t total = hdr_end + 4 + clen;
+            if (pending.size() >= total) {
+                std::string out = pending.substr(0, total);
+                pending.erase(0, total);
+                return out;
+            }
+        }
+        const ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
+        if (n < 0 && errno == EINTR) {
+            continue;
+        }
+        if (n <= 0) {
+            std::string out = pending;
+            pending.clear();
+            return out;
+        }
+        pending.append(buf, static_cast<std::size_t>(n));
+    }
+}
+
+int connect_local(std::uint16_t port) {
+    int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) return -1;
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(port);
+    ::inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
+    timeval tv{};
+    tv.tv_sec = 5;
+    ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    if (::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
+        ::close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+std::string post_request(const std::string& body, bool close_after) {
+    return "POST /v1/completions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: " +
+           std::to_string(body.size()) + "\r\n" + (close_after ? "Connection: close\r\n" : "") + "\r\n" + body;
+}
+
+void test_backend(infer::BackendKind kind, bool sqpoll, const char* expect_backend, bool disable_uring) {
+    if (disable_uring) {
+        ::setenv("INFER_DISABLE_IO_URING", "1", 1);
+    } else {
+        ::unsetenv("INFER_DISABLE_IO_URING");
+    }
+    infer::ServerConfig cfg;
+    cfg.host = "127.0.0.1";
+    cfg.port = 0;
+    cfg.backend = kind;
+    cfg.sqpoll = sqpoll;
+    cfg.scheduler.kv_config.num_blocks = 256;
+    cfg.scheduler.kv_config.head_dim = 64;
+
+    infer::InferenceServer server(cfg);
+    CHECK(server.start());
+    const std::uint16_t port = server.bound_port();
+    CHECK(port > 0);
+    std::thread srv_thread([&] { server.serve_forever(); });
+
+    const std::string health =
+        http_exchange(port, "GET /healthz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    CHECK(health.find("200 OK") != std::string::npos);
+    const std::string want = std::string("\"backend\":\"") + expect_backend + "\"";
+    CHECK(health.find(want) != std::string::npos);
+    if (disable_uring) {
+        CHECK(!server.using_io_uring());
+        CHECK(server.backend_detail().find("fallback") != std::string::npos);
+    }
+
+    // Keep-alive: many sequential requests on one connection, including
+    // fragmented writes and a pipelined pair.
+    {
+        const int fd = connect_local(port);
+        CHECK(fd >= 0);
+        std::string pending;
+        for (int i = 0; i < 40; ++i) {
+            std::string req;
+            if (i % 2 == 0) {
+                req = "GET /healthz HTTP/1.1\r\nHost: localhost\r\n\r\n";
+            } else {
+                req = post_request("{\"prompt\":\"keep alive\",\"max_tokens\":5}", false);
+            }
+            if (i % 4 == 1) {
+                // Fragment the request into small writes.
+                for (std::size_t off = 0; off < req.size(); off += 7) {
+                    const std::size_t len = std::min<std::size_t>(7, req.size() - off);
+                    ::send(fd, req.data() + off, len, 0);
+                }
+            } else {
+                ::send(fd, req.data(), req.size(), 0);
+            }
+            const std::string resp = read_http_response(fd, pending);
+            CHECK(resp.find("200 OK") != std::string::npos);
+            if (i % 2 == 1) {
+                CHECK(resp.find("\"completion_tokens\":5") != std::string::npos);
+            }
+        }
+        const std::string pipe = "GET /healthz HTTP/1.1\r\nHost: localhost\r\n\r\nGET /healthz HTTP/1.1\r\nHost: localhost\r\n\r\n";
+        ::send(fd, pipe.data(), pipe.size(), 0);
+        CHECK(read_http_response(fd, pending).find("200 OK") != std::string::npos);
+        CHECK(read_http_response(fd, pending).find("200 OK") != std::string::npos);
+        ::close(fd);
+    }
+
+    // Concurrent clients mixing JSON and SSE streaming completions.
+    {
+        constexpr int kClients = 16;
+        constexpr int kReqs = 12;
+        std::atomic<int> ok{0};
+        std::vector<std::thread> clients;
+        for (int c = 0; c < kClients; ++c) {
+            clients.emplace_back([&, c] {
+                int fd = connect_local(port);
+                if (fd < 0) return;
+                std::string pending;
+                for (int i = 0; i < kReqs; ++i) {
+                    const bool stream = ((i + c) % 3) == 0;
+                    const std::string body = std::string("{\"prompt\":\"concurrent client\",\"max_tokens\":6,\"stream\":") +
+                                             (stream ? "true}" : "false}");
+                    // SSE responses are Connection: close, so reconnect afterwards.
+                    const std::string req = post_request(body, stream);
+                    if (::send(fd, req.data(), req.size(), 0) <= 0) break;
+                    const std::string resp = read_http_response(fd, pending);
+                    if (stream) {
+                        if (resp.find("text/event-stream") != std::string::npos &&
+                            resp.find("data: [DONE]") != std::string::npos) {
+                            ok.fetch_add(1);
+                        }
+                        ::close(fd);
+                        fd = connect_local(port);
+                        pending.clear();
+                        if (fd < 0) break;
+                    } else if (resp.find("\"completion_tokens\":6") != std::string::npos) {
+                        ok.fetch_add(1);
+                    }
+                }
+                if (fd >= 0) ::close(fd);
+            });
+        }
+        for (auto& t : clients) t.join();
+        CHECK(ok.load() == kClients * kReqs);
+    }
+
+    // Abrupt client disconnects while requests are in flight must not leak or crash.
+    for (int i = 0; i < 100; ++i) {
+        const int fd = connect_local(port);
+        if (fd < 0) continue;
+        const std::string req = post_request("{\"prompt\":\"disconnect\",\"max_tokens\":16,\"stream\":true}", false);
+        ::send(fd, req.data(), req.size(), 0);
+        ::close(fd);
+    }
+    const std::string health2 =
+        http_exchange(port, "GET /healthz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    CHECK(health2.find("200 OK") != std::string::npos);
+
+    server.stop();
+    srv_thread.join();
+    ::unsetenv("INFER_DISABLE_IO_URING");
+    std::cout << "[PASS] test_backend (" << expect_backend << (disable_uring ? ", forced fallback" : "")
+              << ", detail=\"" << server.backend_detail() << "\", port=" << port << ")\n";
+}
+
+void test_io_uring_probe_and_fallback() {
+    ::unsetenv("INFER_DISABLE_IO_URING");
+    const auto probe = infer::probe_io_uring();
+    std::cout << "[INFO] io_uring probe: available=" << (probe.available ? "yes" : "no")
+              << " errno=" << probe.error_code << "\n";
+    ::setenv("INFER_DISABLE_IO_URING", "1", 1);
+    const auto forced = infer::probe_io_uring();
+    CHECK(!forced.available);
+    ::unsetenv("INFER_DISABLE_IO_URING");
+}
 #endif
 
 }  // namespace
@@ -388,8 +627,13 @@ int main() {
     test_kv_cache_prefix_cow_lru();
     test_quant_kernels_and_paged_attention();
     test_metrics_and_scheduler();
+    test_q8_gemm_tail_tiles_match_reference();
 #if defined(__linux__)
     test_linux_epoll_server();
+    test_io_uring_probe_and_fallback();
+    test_backend(infer::BackendKind::IoUring, false, "io_uring", false);
+    test_backend(infer::BackendKind::IoUring, true, "io_uring-sqpoll", false);
+    test_backend(infer::BackendKind::IoUring, false, "epoll", true);
 #endif
     if (g_failures > 0) {
         std::cerr << "FAILED with " << g_failures << " assertion failure(s).\n";

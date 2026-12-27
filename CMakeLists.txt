@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(infer_runtime VERSION 0.1.0 LANGUAGES CXX)
+project(infer_runtime VERSION 0.2.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -25,10 +25,20 @@ find_package(Threads REQUIRED)
 target_link_libraries(infer_core PUBLIC Threads::Threads)
 
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
-    add_library(infer_server_lib STATIC cpp/src/server.cpp)
+    add_library(infer_server_lib STATIC cpp/src/server.cpp cpp/src/server_uring.cpp)
     target_include_directories(infer_server_lib PUBLIC cpp/include)
     target_compile_options(infer_server_lib PRIVATE -Wall -Wextra -Wpedantic)
     target_link_libraries(infer_server_lib PUBLIC infer_core)
+    # io_uring backend uses liburing (headers + thin syscall wrappers).
+    find_path(LIBURING_INCLUDE_DIR liburing.h)
+    find_library(LIBURING_LIBRARY uring)
+    if(LIBURING_INCLUDE_DIR AND LIBURING_LIBRARY)
+        target_include_directories(infer_server_lib PRIVATE ${LIBURING_INCLUDE_DIR})
+        target_link_libraries(infer_server_lib PUBLIC ${LIBURING_LIBRARY})
+        message(STATUS "io_uring backend: using liburing (${LIBURING_LIBRARY})")
+    else()
+        message(FATAL_ERROR "liburing not found: install liburing-dev (apt-get install liburing-dev)")
+    endif()
 
     add_executable(infer_server cpp/src/main.cpp)
     target_compile_options(infer_server PRIVATE -Wall -Wextra -Wpedantic)

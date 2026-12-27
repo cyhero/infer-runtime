@@ -37,12 +37,31 @@ int main(int argc, char** argv) {
             cfg.scheduler.hidden_dim = std::strtoull(next_val("--hidden-dim").c_str(), nullptr, 10);
         } else if (arg == "--max-batch") {
             cfg.scheduler.max_batch_size = std::strtoull(next_val("--max-batch").c_str(), nullptr, 10);
+        } else if (arg == "--backend") {
+            const std::string v = next_val("--backend");
+            if (v == "epoll") {
+                cfg.backend = infer::BackendKind::Epoll;
+            } else if (v == "io_uring" || v == "io_uring-sqpoll") {
+                cfg.backend = infer::BackendKind::IoUring;
+                if (v == "io_uring-sqpoll") {
+                    cfg.sqpoll = true;
+                }
+            } else {
+                std::cerr << "Unknown --backend '" << v << "' (expected epoll|io_uring)\n";
+                return 2;
+            }
+        } else if (arg == "--sqpoll") {
+            cfg.sqpoll = true;
         } else if (arg == "--log-json") {
             cfg.log_json = true;
         } else if (arg == "--help" || arg == "-h") {
             std::cout << "infer_server — High-performance C++20 AI Inference Serving Engine\n"
                       << "Usage: infer_server [--host 127.0.0.1] [--port 8080] [--kv-blocks 512]\n"
-                      << "                    [--block-size 16] [--hidden-dim 64] [--max-batch 16] [--log-json]\n";
+                      << "                    [--block-size 16] [--hidden-dim 64] [--max-batch 16] [--log-json]\n"
+                      << "                    [--backend epoll|io_uring] [--sqpoll]\n"
+                      << "  --backend io_uring falls back to epoll at runtime if io_uring_setup fails;\n"
+                      << "  --sqpoll requests an io_uring kernel submission-polling thread (optional).\n"
+                      << "  INFER_DISABLE_IO_URING=1 forces the io_uring -> epoll fallback path.\n";
             return 0;
         }
     }
@@ -59,6 +78,7 @@ int main(int argc, char** argv) {
 
     std::cout << "[infer_server] listening on http://" << cfg.host << ":" << server.bound_port()
               << " backend=" << server.backend_name()
+              << " (" << server.backend_detail() << ")"
               << " simd=" << infer::active_simd_isa()
               << " kv_blocks=" << cfg.scheduler.kv_config.num_blocks << std::endl;
 

@@ -13,15 +13,27 @@
 
 namespace infer {
 
+// Serving event-loop backend selection (--backend epoll|io_uring).
+enum class BackendKind { Epoll, IoUring };
+
+// Result of probing whether the running kernel permits io_uring_setup.
+struct IoUringProbe {
+    bool available = false;
+    int error_code = 0;  // errno from io_uring_setup when unavailable
+};
+IoUringProbe probe_io_uring() noexcept;
+
 struct ServerConfig {
     std::string host = "127.0.0.1";
     std::uint16_t port = 8080;
     std::size_t max_connections = 4096;
     bool log_json = false;
     SchedulerConfig scheduler{};
+    BackendKind backend = BackendKind::Epoll;
+    bool sqpoll = false;  // request IORING_SETUP_SQPOLL (falls back to regular io_uring)
 };
 
-// Clean event-loop backend abstraction (Linux epoll in v0.1.0; io_uring backend in Phase 2).
+// Clean readiness-based event-loop backend abstraction (implemented by epoll).
 class EventLoopBackend {
 public:
     virtual ~EventLoopBackend() = default;
@@ -46,7 +58,7 @@ public:
 class InferenceServer {
 public:
     explicit InferenceServer(const ServerConfig& cfg);
-    ~InferenceServer();
+    ~InferenceServer();  // defined in server_uring.cpp (needs complete UringState)
 
     InferenceServer(const InferenceServer&) = delete;
     InferenceServer& operator=(const InferenceServer&) = delete;
@@ -61,6 +73,9 @@ public:
     [[nodiscard]] std::uint16_t bound_port() const noexcept { return bound_port_; }
     [[nodiscard]] ContinuousScheduler& scheduler() noexcept { return scheduler_; }
     [[nodiscard]] const char* backend_name() const noexcept {
+        if (use_uring_) {
+            return uring_sqpoll_ ? "io_uring-sqpoll" : "io_uring";
+        }
         return backend_ ? backend_->name() : "none";
     }
 
@@ -74,6 +89,17 @@ private:
         bool close_after_write = false;
         bool in_flight = false;
         bool sse_started = false;
+        // io_uring completion-path state.
+        bool recv_armed = false;     // a recv SQE is outstanding
+        bool send_armed = false;     // a send SQE is outstanding
+        bool peer_closed = false;    // peer half-closed; close once writes drain
+        bool closing = false;        // close requested; waiting for outstanding CQEs
+        int recv_buf_idx = -1;       // registered buffer used by outstanding recv (-1 = scratch)
+        int send_buf_idx = -1;       // registered buffer used by outstanding send (-1 = scratch)
+        std::size_t send_len = 0;    // bytes submitted in outstanding send
+        std::unique_ptr<char[]> recv_scratch;
+        std::unique_ptr<char[]> send_scratch;
+        std::uint64_t generation = 0; // unique per accepted connection (fd numbers are reused)
     };
 
     struct PendingWrite {
@@ -81,15 +107,24 @@ private:
         std::string payload;
         bool finish_request = false;
         bool close_after = false;
+        std::uint64_t generation = 0;
     };
 
     void accept_connections();
     void handle_read(int fd);
+    void process_read_buffer(int fd);
     void handle_write(int fd);
     void close_connection(int fd);
     void drain_pending_writes();
-    void enqueue_write(int fd, std::string data, bool finish_request, bool close_after);
+    void enqueue_write(int fd, std::uint64_t generation, std::string data, bool finish_request, bool close_after);
     void wakeup_loop();
+
+    // io_uring completion-based path (implemented in cpp/src/server_uring.cpp).
+    bool start_uring();
+    void serve_uring();
+    void uring_flush_writes(int fd);
+    void uring_close_connection(int fd);
+    void uring_teardown();
 
     void dispatch_http_request(Connection& conn,
                                const std::string& method,
@@ -117,6 +152,18 @@ private:
 
     std::mutex pending_mu_;
     std::vector<PendingWrite> pending_writes_;
+    std::uint64_t next_conn_generation_ = 1;
+
+    bool use_uring_ = false;
+    bool uring_sqpoll_ = false;
+    std::string backend_detail_;
+    struct UringState;
+    std::unique_ptr<UringState> uring_;
+
+public:
+    // Human-readable description of the active backend and any fallback reason.
+    [[nodiscard]] const std::string& backend_detail() const noexcept { return backend_detail_; }
+    [[nodiscard]] bool using_io_uring() const noexcept { return use_uring_; }
 };
 
 }  // namespace infer

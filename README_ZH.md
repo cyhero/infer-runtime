@@ -114,3 +114,110 @@ make all
 ## 许可证
 
 [MIT](./LICENSE)
+
+---
+
+## Phase 2（v0.2.0）：io_uring 后端、性能剖析与内核调优
+
+### io_uring 推理服务后端
+
+通过 `infer_server --backend epoll|io_uring` 选择事件循环（默认 `epoll`）。io_uring 后端（`cpp/src/server_uring.cpp`）采用**完成（completion）模型**：服务端将 I/O 本身提交到提交队列（SQ），再处理完成队列（CQ）中的结果，而不是 `epoll_wait` 之后再调用 `recv`/`send` 系统调用。
+
+| 机制 | 说明 |
+|---|---|
+| 接受连接 | 监听 socket 上的 multishot `IORING_OP_ACCEPT`；若内核终止 multishot 会自动重新提交。 |
+| 接收 | 使用 `IORING_OP_READ_FIXED` 读入 **1024 × 8 KiB 页对齐注册缓冲区**（`io_uring_register_buffers`）；注册失败或缓冲池耗尽时退回普通 `recv`。 |
+| 发送 | 将待发送数据拷贝到注册缓冲区，用 `IORING_OP_WRITE_FIXED` 发送（暂存内存稳定，发送期间 `write_buf` 可继续追加）；否则使用 `send(MSG_NOSIGNAL)`。部分写会重新提交。 |
+| 跨线程唤醒 | 调度线程写入响应后通知 `eventfd`，事件循环通过该 eventfd 上的 **multishot poll** 被唤醒（与 epoll 设计一致）。 |
+| SQPOLL | `--sqpoll`（或 `--backend io_uring-sqpoll`）请求 `IORING_SETUP_SQPOLL`；内核拒绝时自动改为普通 io_uring。 |
+| 回退 | `io_uring_setup` 失败（旧内核、seccomp、`kernel.io_uring_disabled`）时记录原因并使用 epoll；`INFER_DISABLE_IO_URING=1` 可强制走回退路径用于测试。 |
+| 协议共享 | 两种后端共用 HTTP/1.1 解析、SSE 流式输出与路由（`process_read_buffer` / `dispatch_http_request`）。 |
+| fd 生命周期 | 连接 fd 在其所有未完成 CQE 回收后才关闭；每个连接带有 generation 编号，已断开客户端的调度完成回调会被丢弃，不会写入复用了同一 fd 的新客户端。 |
+
+`GET /healthz` 返回当前后端（`epoll`、`io_uring`、`io_uring-sqpoll`）。构建依赖：`liburing-dev`。
+
+### A/B 压测：epoll vs io_uring（`inferctl bench`）
+
+测试环境：本机 8 核 Intel Xeon 虚拟机（Linux 6.12，io_uring 与 SQPOLL **均可用**）。`POST /v1/completions`，每请求生成 8 tokens，keep-alive；3 轮 × 5 s 取中位数。TTFT/TPOT 为服务端 HDR 直方图分位数（`/v1/metrics?format=json`，取桶上界）。
+
+| 负载 | 后端 | QPS（中位数） | P50 | P95 | P99 | TTFT P50/P95/P99 (µs) | TPOT P50/P95/P99 (µs) | 错误 |
+|---|---|---:|---:|---:|---:|---|---|---:|
+| completions c=1 | epoll | 10,999 | 0.08 ms | 0.11 ms | 0.15 ms | 8 / 11 / 15 | 1 / 2 / 3 | 0 |
+| completions c=1 | io_uring | **11,597** | 0.07 ms | 0.10 ms | 0.13 ms | 7 / 11 / 13 | 1 / 2 / 3 | 0 |
+| completions c=1 | io_uring+sqpoll | 9,859 | 0.09 ms | 0.12 ms | 0.14 ms | 7 / 11 / 14 | 1 / 2 / 3 | 0 |
+| completions c=8 | epoll | 36,942 | 0.19 ms | 0.31 ms | 0.45 ms | 19 / 38 / 52 | 14 / 30 / 42 | 0 |
+| completions c=8 | io_uring | **38,455** | 0.19 ms | 0.29 ms | 0.47 ms | 19 / 32 / 44 | 14 / 27 / 38 | 0 |
+| completions c=8 | io_uring+sqpoll | 36,111 | 0.20 ms | 0.32 ms | 0.52 ms | 18 / 34 / 48 | 13 / 29 / 40 | 0 |
+| completions c=32 | epoll | **42,955** | 0.70 ms | 1.05 ms | 1.30 ms | 352 / 496 / 640 | 36 / 64 / 88 | 0 |
+| completions c=32 | io_uring | 41,572 | 0.71 ms | 1.11 ms | 1.35 ms | 336 / 512 / 672 | 36 / 68 / 92 | 0 |
+| completions c=32 | io_uring+sqpoll | 37,729 | 0.78 ms | 1.22 ms | 1.62 ms | 336 / 544 / 704 | 38 / 76 / 104 | 0 |
+| completions c=64 | epoll | **43,013** | 1.47 ms | 2.01 ms | 2.41 ms | 1088 / 1472 / 1664 | 36 / 64 / 84 | 0 |
+| completions c=64 | io_uring | 42,821 | 1.42 ms | 2.06 ms | 2.42 ms | 1088 / 1472 / 1664 | 36 / 68 / 84 | 0 |
+| completions c=64 | io_uring+sqpoll | 41,031 | 1.44 ms | 2.22 ms | 2.78 ms | 1024 / 1600 / 1856 | 36 / 72 / 96 | 0 |
+| `GET /healthz` c=8 | epoll | 98,550 | 0.06 ms | 0.13 ms | 0.30 ms | – | – | 0 |
+| `GET /healthz` c=8 | io_uring | **106,482** | 0.06 ms | 0.11 ms | 0.23 ms | – | – | 0 |
+| `GET /healthz` c=8 | io_uring+sqpoll | 86,455 | 0.07 ms | 0.13 ms | 0.37 ms | – | – | 0 |
+| `GET /healthz` c=32 | epoll | 114,713 | 0.20 ms | 0.58 ms | 1.10 ms | – | – | 0 |
+| `GET /healthz` c=32 | io_uring | 106,686 | 0.25 ms | 0.48 ms | 1.06 ms | – | – | 0 |
+| `GET /healthz` c=32 | io_uring+sqpoll | **120,161** | 0.19 ms | 0.50 ms | 1.13 ms | – | – | 0 |
+
+**如实结论**：在本机回环、单进程场景下，两种后端的差距处于 ±5–10% 的运行波动范围内。低并发（c=1、c=8）及 `/healthz` c=8 时 io_uring 略优；completions c=32/64 时 epoll 略优。该负载主要受调度/模型计算与 HTTP 解析限制，而非系统调用开销；SQPOLL 会额外占用一个内核轮询线程，在与压测客户端共享的 8 核机器上反而带来损耗。
+
+### 性能剖析
+
+`perf` 已安装（6.12），但本虚拟机**不提供硬件 PMU 事件**（`perf stat -e cycles` 显示 `<not supported>`），软件事件 `context-switches` 在此始终为 0。因此缓存数据使用 `valgrind --tool=cachegrind`，CPU 占用使用 `perf stat -e task-clock -p <server>`（5 s，c=32，completions）：
+
+| 后端 | 吞吐 | 服务端 task-clock | 服务端占用 CPU 数 |
+|---|---:|---:|---:|
+| epoll | 43,649 req/s | 7,346 ms | 1.46 |
+| io_uring | 43,193 req/s | 7,583 ms | 1.51 |
+| io_uring+sqpoll | 39,251 req/s | 11,149 ms | 2.22 |
+
+### Q8_0 微内核调优
+
+- **4×4 寄存器分块**（含 4×1、1×4、1×1 尾块）：16 个累加器保存在 YMM 寄存器中，激活块与权重块在 tile 内复用；M=1 解码路径使用 1×4 tile。
+- **VNNI**：CPU 支持 `avx_vnni` 与 `avx512_vnni`，int8 点积由 `vpmaddubsw`+`vpmaddwd` 合并为一条 `vpdpbusd`（一个 Q8_0 块正好 32 个 int8，故使用 256 位通道）。
+- **软件预取**：提前 6 个块预取权重（大 K 形状受益）。
+- **线程局部暂存**：量化激活不再每次 GEMM 调用都堆分配。
+- 调度器热点原子变量 `running_`、`next_req_id_`、`active_sequences_` 均改为 `alignas(64)`。
+
+优化前后对比（7 次取最优，同一进程内对比以相同编译选项编译的 v0.1.0 内核）：
+
+| 形状 (M×N×K) | v0.1.0 | v0.2.0 | 加速比 |
+|---|---:|---:|---:|
+| 1×128×64（解码） | 24.56 GFLOPS | 35.55 GFLOPS | **1.45×** |
+| 1×192×64 | 27.18 GFLOPS | 41.03 GFLOPS | **1.51×** |
+| 16×128×64 | 24.66 GFLOPS | 34.39 GFLOPS | **1.39×** |
+| 64×512×512 | 43.61 GFLOPS | 61.90 GFLOPS | **1.42×** |
+| 63×511×512（尾块） | 44.37 GFLOPS | 61.30 GFLOPS | **1.38×** |
+| 128×1024×1024 | 47.60 GFLOPS | 68.40 GFLOPS | **1.44×** |
+| 1×4096×4096 | 33.20 GFLOPS | 48.12 GFLOPS | **1.45×** |
+
+输出与 v0.1.0 内核最大差异 3.1e-5（浮点累加顺序不同）。单独考察 VNNI：相同寄存器分块内核在 64×512×512 下不带 VNNI 为 53.94 GFLOPS，带 VNNI 为 61.81 GFLOPS（**1.15×**）。关闭预取对 64×512×512 基本无影响，但在 1×4096×4096 下损失约 8%。
+
+Cachegrind（AVX2 构建；Valgrind 3.24 无法解码 EVEX 编码的 VNNI 指令）：
+
+| 形状 | 指标 | v0.1.0 | v0.2.0 |
+|---|---|---:|---:|
+| 64×512×512 ×20 | 指令数 | 202,150,069 | 144,349,540（−29%） |
+| | D1 读缺失 | 5,982,900 | 1,558,637（−74%） |
+| | 条件分支预测失败 | 810,566 | 154,379（−81%） |
+| 1×128×64 ×20000 | 指令数 | 180,294,614 | 126,061,895（−30%） |
+| | 条件分支预测失败 | 453,802 | 133,936（−70%） |
+| 128×1024×1024 ×4 | 指令数 | 318,681,761 | 235,242,356（−26%） |
+| | D1 读缺失 | 9,558,609 | 2,480,833（−74%） |
+
+伪共享微基准（`bench_engine`，3 个原子变量紧凑排列 vs `alignas(64)`）：
+
+| 线程数 | 紧凑排列 | `alignas(64)` 填充 | 加速比 |
+|---:|---:|---:|---:|
+| 1 | 176.25 Mops/s | 176.57 Mops/s | 1.00× |
+| 2 | 55.58 Mops/s | 352.71 Mops/s | **6.35×** |
+| 3 | 53.43 Mops/s | 525.58 Mops/s | **9.84×** |
+| 8 | 50.16 Mops/s | 133.19 Mops/s | **2.66×** |
+
+### Phase 2 发现并修复的问题
+
+- **SIGPIPE 崩溃**：io_uring `WRITE_FIXED` 无法传 `MSG_NOSIGNAL`，SSE 流式过程中客户端断开会导致进程被 SIGPIPE 杀死（退出码 141）；已在服务启动时忽略 `SIGPIPE`。
+- **fd 复用后的过期回调**（原有问题，epoll 同样存在）：调度回调捕获客户端 fd，客户端断开且 fd 被复用后，剩余 token 会写入新客户端；已通过每连接 generation 编号修复。
+- **测试客户端 EINTR**：测试读取函数把被信号中断的 `recv` 当作 EOF；已改为重试。

@@ -150,11 +150,130 @@ sched.stop()
 
 ## Roadmap
 
-- **v0.1.0 (Current)**: C++20 core engine, `epoll` HTTP/SSE server, AVX2+FMA `Q8_0` & Paged Attention kernels, `pybind11` bindings, consolidated `inferctl` CLI.
-- **Phase 2**: `io_uring` backend (`--backend epoll|io_uring`) + `perf`/flamegraph-guided micro-optimizations.
+- **v0.1.0**: C++20 core engine, `epoll` HTTP/SSE server, AVX2+FMA `Q8_0` & Paged Attention kernels, `pybind11` bindings, consolidated `inferctl` CLI.
+- **v0.2.0 (Current)**: completion-based `io_uring` backend (`--backend epoll|io_uring`, optional `--sqpoll`, registered buffers, epoll fallback), Q8_0 4×4 register-blocked VNNI kernel, cache-line padding of scheduler atomics.
 - **Phase 3**: Red-Team vs Blue-Team adversarial hardening, HTTP/SSE fuzzing, and KV-Cache concurrency torture tests.
 - **Phase 4**: Zero-copy `mmap` GGUF/safetensors reader + RadixTree prefix cache.
 
 ## License
 
 [MIT](./LICENSE)
+
+---
+
+## Phase 2 (v0.2.0): io_uring Backend, Profiling & Kernel Tuning
+
+### io_uring serving backend
+
+`infer_server --backend epoll|io_uring` selects the event loop (default `epoll`). The io_uring backend (`cpp/src/server_uring.cpp`) is **completion-based**: the server submits the I/O itself through the submission queue and reacts to completion-queue entries, instead of `epoll_wait` followed by `recv`/`send` syscalls.
+
+| Mechanism | Detail |
+|---|---|
+| Accept | `IORING_OP_ACCEPT` multishot on the listening socket; re-armed automatically if the kernel drops multishot. |
+| Receive | `IORING_OP_READ_FIXED` into a pool of **1024 × 8 KiB page-aligned registered buffers** (`io_uring_register_buffers`); falls back to plain `recv` into a per-connection scratch buffer when registration fails or the pool is exhausted. |
+| Send | Payload is copied into a registered buffer and sent with `IORING_OP_WRITE_FIXED` (stable staging memory, so `write_buf` may grow while a send is in flight); plain `send(MSG_NOSIGNAL)` otherwise. Partial writes are resubmitted. |
+| Cross-thread wakeup | Scheduler threads enqueue token/response writes and signal an `eventfd`; a **multishot poll** on that eventfd wakes the loop (same design as epoll). |
+| SQPOLL | `--sqpoll` (or `--backend io_uring-sqpoll`) requests `IORING_SETUP_SQPOLL`; if the kernel refuses, the backend retries without SQPOLL. |
+| Fallback | If `io_uring_setup` fails (old kernel, seccomp, `kernel.io_uring_disabled`), the server logs the reason and serves with epoll. `INFER_DISABLE_IO_URING=1` forces this path for testing. |
+| Shared protocol | Both backends share HTTP/1.1 parsing, SSE streaming and routing (`process_read_buffer` / `dispatch_http_request`). |
+| fd lifetime | A connection fd is closed only after all outstanding CQEs for it are reaped, so fd numbers are never reused while the kernel still holds operations on them. Each connection carries a generation id; completions produced by the scheduler for a client that already disconnected are dropped instead of being written to a new client that reused the fd. |
+
+`GET /healthz` reports the active backend (`epoll`, `io_uring`, `io_uring-sqpoll`); the startup log prints details such as `io_uring+sqpoll+registered-buffers` or the fallback reason.
+
+Build dependency: `liburing-dev` (`sudo apt-get install liburing-dev`).
+
+### A/B benchmark: epoll vs io_uring (`inferctl bench`)
+
+Measured on this 8-core Intel Xeon VM (Linux 6.12, io_uring **available**, SQPOLL **available**). `POST /v1/completions`, 8 generated tokens/request, keep-alive; median of 3 rounds × 5 s. TTFT/TPOT are the server-side HDR histogram percentiles (`/v1/metrics?format=json`, bucket upper bounds).
+
+| Workload | Backend | QPS (median) | Lat P50 | Lat P95 | Lat P99 | TTFT P50/P95/P99 (µs) | TPOT P50/P95/P99 (µs) | Errors |
+|---|---|---:|---:|---:|---:|---|---|---:|
+| completions c=1 | epoll | 10,999 | 0.08 ms | 0.11 ms | 0.15 ms | 8 / 11 / 15 | 1 / 2 / 3 | 0 |
+| completions c=1 | io_uring | **11,597** | 0.07 ms | 0.10 ms | 0.13 ms | 7 / 11 / 13 | 1 / 2 / 3 | 0 |
+| completions c=1 | io_uring+sqpoll | 9,859 | 0.09 ms | 0.12 ms | 0.14 ms | 7 / 11 / 14 | 1 / 2 / 3 | 0 |
+| completions c=8 | epoll | 36,942 | 0.19 ms | 0.31 ms | 0.45 ms | 19 / 38 / 52 | 14 / 30 / 42 | 0 |
+| completions c=8 | io_uring | **38,455** | 0.19 ms | 0.29 ms | 0.47 ms | 19 / 32 / 44 | 14 / 27 / 38 | 0 |
+| completions c=8 | io_uring+sqpoll | 36,111 | 0.20 ms | 0.32 ms | 0.52 ms | 18 / 34 / 48 | 13 / 29 / 40 | 0 |
+| completions c=32 | epoll | **42,955** | 0.70 ms | 1.05 ms | 1.30 ms | 352 / 496 / 640 | 36 / 64 / 88 | 0 |
+| completions c=32 | io_uring | 41,572 | 0.71 ms | 1.11 ms | 1.35 ms | 336 / 512 / 672 | 36 / 68 / 92 | 0 |
+| completions c=32 | io_uring+sqpoll | 37,729 | 0.78 ms | 1.22 ms | 1.62 ms | 336 / 544 / 704 | 38 / 76 / 104 | 0 |
+| completions c=64 | epoll | **43,013** | 1.47 ms | 2.01 ms | 2.41 ms | 1088 / 1472 / 1664 | 36 / 64 / 84 | 0 |
+| completions c=64 | io_uring | 42,821 | 1.42 ms | 2.06 ms | 2.42 ms | 1088 / 1472 / 1664 | 36 / 68 / 84 | 0 |
+| completions c=64 | io_uring+sqpoll | 41,031 | 1.44 ms | 2.22 ms | 2.78 ms | 1024 / 1600 / 1856 | 36 / 72 / 96 | 0 |
+| `GET /healthz` c=8 | epoll | 98,550 | 0.06 ms | 0.13 ms | 0.30 ms | – | – | 0 |
+| `GET /healthz` c=8 | io_uring | **106,482** | 0.06 ms | 0.11 ms | 0.23 ms | – | – | 0 |
+| `GET /healthz` c=8 | io_uring+sqpoll | 86,455 | 0.07 ms | 0.13 ms | 0.37 ms | – | – | 0 |
+| `GET /healthz` c=32 | epoll | 114,713 | 0.20 ms | 0.58 ms | 1.10 ms | – | – | 0 |
+| `GET /healthz` c=32 | io_uring | 106,686 | 0.25 ms | 0.48 ms | 1.06 ms | – | – | 0 |
+| `GET /healthz` c=32 | io_uring+sqpoll | **120,161** | 0.19 ms | 0.50 ms | 1.13 ms | – | – | 0 |
+
+**Honest reading:** on this loopback, single-process setup the two backends are within run-to-run noise of each other (roughly ±5–10%). io_uring is slightly ahead at low concurrency (c=1, c=8) and on `/healthz` c=8; epoll is slightly ahead for completions at c=32/64. The workload is dominated by the scheduler/model step and HTTP parsing rather than syscall overhead, and SQPOLL costs an extra kernel polling thread (see `perf` below), which hurts on an 8-core box shared with the load generator. io_uring's advantage is expected to grow with many connections and higher syscall rates.
+
+### Profiling
+
+`perf` is installed (6.12), but **hardware PMU events are not available** in this VM (`perf stat -e cycles` → `<not supported>`), and software `context-switches` always reads 0 here, so cache-miss data comes from `valgrind --tool=cachegrind` and CPU usage from `perf stat -e task-clock` attached to the server process during a 5 s `inferctl bench` run (c=32, completions):
+
+| Backend | Throughput | Server task-clock | CPUs utilized by server |
+|---|---:|---:|---:|
+| epoll | 43,649 req/s | 7,346 ms | 1.46 |
+| io_uring | 43,193 req/s | 7,583 ms | 1.51 |
+| io_uring+sqpoll | 39,251 req/s | 11,149 ms | 2.22 |
+
+(`/healthz` c=32: epoll 94,330 req/s / 4,532 ms; io_uring 104,288 req/s / 4,534 ms; io_uring+sqpoll 92,816 req/s / 6,303 ms.)
+
+### Q8_0 micro-kernel tuning
+
+The v0.1.0 `gemm_q8_0` computed one dot product per output, re-reading the activation row for every weight row and reducing horizontally once per block-loop. v0.2.0 uses:
+
+- **4×4 register blocking** (with 4×1, 1×4 and 1×1 tails): 16 float accumulators kept in YMM registers; each activation block is loaded once per 4 weight rows and each weight block once per 4 activation rows. The M=1 decode path uses a 1×4 tile.
+- **VNNI**: when `__AVXVNNI__` or `__AVX512VNNI__`+`__AVX512VL__` is available (this CPU has `avx_vnni` and `avx512_vnni`), the int8 dot uses one `vpdpbusd` instead of `vpmaddubsw`+`vpmaddwd`. 256-bit lanes are used because one Q8_0 block is exactly 32 int8 values.
+- **Software prefetch** of weight blocks 6 blocks ahead (helps large-K shapes).
+- **Thread-local scratch** for quantized activations (no heap allocation per GEMM call).
+- The scheduler's hot atomics (`running_`, `next_req_id_`, `active_sequences_`) are now each `alignas(64)`.
+
+Before/after, best of 7 runs, same process, old kernel = v0.1.0 source compiled with identical flags:
+
+| Shape (M×N×K) | v0.1.0 | v0.2.0 | Speedup |
+|---|---:|---:|---:|
+| 1×128×64 (decode) | 24.56 GFLOPS | 35.55 GFLOPS | **1.45×** |
+| 1×192×64 | 27.18 GFLOPS | 41.03 GFLOPS | **1.51×** |
+| 16×128×64 | 24.66 GFLOPS | 34.39 GFLOPS | **1.39×** |
+| 64×512×512 | 43.61 GFLOPS | 61.90 GFLOPS | **1.42×** |
+| 63×511×512 (tail tiles) | 44.37 GFLOPS | 61.30 GFLOPS | **1.38×** |
+| 128×1024×1024 | 47.60 GFLOPS | 68.40 GFLOPS | **1.44×** |
+| 1×4096×4096 | 33.20 GFLOPS | 48.12 GFLOPS | **1.45×** |
+
+Outputs match the v0.1.0 kernel within 3.1e-5 (float rounding order). Isolating the ISA: the same register-blocked kernel without VNNI reaches 53.94 GFLOPS vs 61.81 GFLOPS with VNNI at 64×512×512 (**1.15×** from VNNI). Disabling prefetch changes 64×512×512 by ~0% but costs ~8% at 1×4096×4096.
+
+Cachegrind (AVX2-only builds, because Valgrind 3.24 cannot decode the EVEX-encoded VNNI instructions):
+
+| Shape | Metric | v0.1.0 | v0.2.0 |
+|---|---|---:|---:|
+| 64×512×512 ×20 | Instructions | 202,150,069 | 144,349,540 (−29%) |
+| | D1 read misses | 5,982,900 | 1,558,637 (−74%) |
+| | Conditional branch misses | 810,566 | 154,379 (−81%) |
+| 1×128×64 ×20000 | Instructions | 180,294,614 | 126,061,895 (−30%) |
+| | Conditional branch misses | 453,802 | 133,936 (−70%) |
+| 128×1024×1024 ×4 | Instructions | 318,681,761 | 235,242,356 (−26%) |
+| | D1 read misses | 9,558,609 | 2,480,833 (−74%) |
+
+False-sharing micro-benchmark (`bench_engine`, 3 atomics packed in one line vs `alignas(64)`):
+
+| Threads | Packed | Padded `alignas(64)` | Speedup |
+|---:|---:|---:|---:|
+| 1 | 176.25 Mops/s | 176.57 Mops/s | 1.00× |
+| 2 | 55.58 Mops/s | 352.71 Mops/s | **6.35×** |
+| 3 | 53.43 Mops/s | 525.58 Mops/s | **9.84×** |
+| 8 | 50.16 Mops/s | 133.19 Mops/s | **2.66×** |
+
+### Bugs found and fixed in Phase 2
+
+- **SIGPIPE crash**: `io_uring` `WRITE_FIXED` cannot pass `MSG_NOSIGNAL`; clients disconnecting during SSE streaming killed the whole test process (exit 141). Fixed by ignoring `SIGPIPE` at server start.
+- **Stale completion after fd reuse** (pre-existing, affected epoll too): scheduler callbacks captured the client fd; if that client disconnected and the fd number was reused, its remaining tokens were written to the new client (observed as an SSE fragment on a `/healthz` response). Fixed with per-connection generation ids.
+- **EINTR in test client**: the test reader treated `recv` interrupted by a signal as EOF; fixed to retry.
+
+```bash
+./build-release/infer_server --port 8080 --backend io_uring          # completion-based io_uring
+./build-release/infer_server --port 8080 --backend io_uring --sqpoll # + kernel SQ polling thread
+./build-release/infer_server --port 8080 --backend epoll            # readiness-based epoll (default)
+```
