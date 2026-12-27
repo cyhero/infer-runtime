@@ -1,0 +1,26 @@
+{
+  "url": "http://127.0.0.1:18090/v1/completions",
+  "concurrency": 8,
+  "duration_sec": 5.000579972,
+  "total_reqs": 9207,
+  "success_reqs": 9207,
+  "error_reqs": 0,
+  "rps": 1841.1864326844527,
+  "output_tokens": 294624,
+  "output_tokens_per_sec": 58917.96584590249,
+  "bodies": 20000,
+  "ttft_samples": 9207,
+  "ttft_p50_ms": 1.731908,
+  "ttft_p95_ms": 2.919896,
+  "ttft_p99_ms": 3.436279,
+  "tpot_samples": 9207,
+  "tpot_p50_ms": 0.08313729032258065,
+  "tpot_p95_ms": 0.12086377419354838,
+  "tpot_p99_ms": 0.1490227741935484,
+  "e2e_p50_ms": 4.21726,
+  "e2e_p95_ms": 5.204049,
+  "e2e_p99_ms": 6.367077,
+  "status_codes": {
+    "200": 9207
+  }
+}

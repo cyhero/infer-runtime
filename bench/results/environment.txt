@@ -1,0 +1,16 @@
+date: 2026-12-27T15:24:29+08:00
+git_commit: 80fd8cc3a9d7af10418b22a29a5d12a99b05390a
+uname: Linux 6.12.115+ x86_64 GNU/Linux
+cpu_model: Intel(R) Xeon(R) Processor
+nproc: 8
+memory_mib: 16002
+compiler: c++ (Debian 14.2.0-19) 14.2.0
+go: go version go1.27.3 linux/amd64
+python: Python 3.13.5
+io_uring_disabled_sysctl: 0
+backend_probe_epoll: [infer_server] listening on http://127.0.0.1:18090 backend=epoll (epoll) simd=avx2+fma kv_blocks=512
+backend_probe_io_uring: [infer_server] listening on http://127.0.0.1:18090 backend=io_uring (io_uring+registered-buffers) simd=avx2+fma kv_blocks=512
+backend_probe_io_uring_sqpoll: [infer_server] listening on http://127.0.0.1:18090 backend=io_uring-sqpoll (io_uring+sqpoll+registered-buffers) simd=avx2+fma kv_blocks=512
+matrix: backends=[epoll io_uring] concurrencies=[1 8 32 128] prefix_targets=[0 50 90] runs=5 duration=5s warmup=2s
+server_flags: --kv-blocks 512 --max-batch 16
+workload: prompt_blocks=8 (x16 tokens) max_tokens=32 bodies_per_file=20000 stream=true
