@@ -112,9 +112,11 @@ private:
     std::vector<BlockQ8_0> w_lm_q8_;     // [vocab_size, hidden_dim]
     std::vector<float> token_embed_;     // [vocab_size, hidden_dim]
 
-    std::atomic<bool> running_{false};
-    std::atomic<std::uint64_t> next_req_id_{1};
-    std::atomic<std::size_t> active_sequences_{0};
+    // Each hot atomic lives on its own 64B cache line: `running_`/`active_sequences_`
+    // are written by the worker thread while ingress threads bump `next_req_id_`.
+    alignas(64) std::atomic<bool> running_{false};
+    alignas(64) std::atomic<std::uint64_t> next_req_id_{1};
+    alignas(64) std::atomic<std::size_t> active_sequences_{0};
     std::mutex wake_mu_;
     std::condition_variable wake_cv_;
     std::thread worker_;

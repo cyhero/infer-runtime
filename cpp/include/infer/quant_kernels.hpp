@@ -74,4 +74,7 @@ void reference_attention_f32(const float* query,
 // Returns active SIMD ISA string ("avx2+fma" or "scalar").
 const char* active_simd_isa() noexcept;
 
+// Returns the ISA used by the Q8_0 GEMM micro-kernel ("avx2+vnni", "avx2" or "scalar").
+const char* q8_kernel_isa() noexcept;
+
 }  // namespace infer

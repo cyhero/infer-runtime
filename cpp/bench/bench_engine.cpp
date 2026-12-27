@@ -3,6 +3,7 @@
 #include "infer/memory_pool.hpp"
 #include "infer/quant_kernels.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -186,6 +187,52 @@ void bench_gemm_and_attention() {
     }
 }
 
+
+// False-sharing micro-benchmark: three atomics packed into one cache line vs
+// each padded to its own 64B line (the layout used by the scheduler's hot atomics).
+struct FsPacked {
+    std::atomic<std::uint64_t> a{0};
+    std::atomic<std::uint64_t> b{0};
+    std::atomic<std::uint64_t> c{0};
+};
+struct FsPadded {
+    alignas(64) std::atomic<std::uint64_t> a{0};
+    alignas(64) std::atomic<std::uint64_t> b{0};
+    alignas(64) std::atomic<std::uint64_t> c{0};
+};
+
+template <class S>
+double fs_run(int threads) {
+    S s;
+    constexpr std::uint64_t kIters = 10000000;
+    double best = 1e30;
+    for (int rep = 0; rep < 5; ++rep) {
+        std::vector<std::thread> ts;
+        const auto t0 = Clock::now();
+        for (int t = 0; t < threads; ++t) {
+            ts.emplace_back([&s, t] {
+                std::atomic<std::uint64_t>& x = (t % 3 == 0) ? s.a : (t % 3 == 1 ? s.b : s.c);
+                for (std::uint64_t i = 0; i < kIters; ++i) {
+                    x.fetch_add(1, std::memory_order_relaxed);
+                }
+            });
+        }
+        for (auto& t : ts) t.join();
+        best = std::min(best, elapsed_sec(t0, Clock::now()));
+    }
+    return static_cast<double>(kIters) * threads / best / 1e6;
+}
+
+void bench_false_sharing() {
+    for (int th : {1, 2, 3, 8}) {
+        const double packed = fs_run<FsPacked>(th);
+        const double padded = fs_run<FsPadded>(th);
+        std::cout << "[BENCH] False sharing (" << th << " threads, packed vs alignas(64)): packed="
+                  << std::fixed << std::setprecision(2) << packed << " Mops/s padded=" << padded
+                  << " Mops/s speedup=" << (padded / packed) << "x\n";
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -194,5 +241,6 @@ int main() {
     bench_kv_cache_prefix();
     bench_lockfree_queues();
     bench_gemm_and_attention();
+    bench_false_sharing();
     return 0;
 }

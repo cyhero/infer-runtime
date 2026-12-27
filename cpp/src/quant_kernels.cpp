@@ -132,44 +132,6 @@ inline float dot_f32(const float* a, const float* b, std::size_t n) noexcept {
 #endif
 }
 
-inline float dot_q8_0(const BlockQ8_0* a, const BlockQ8_0* b, std::size_t num_blocks) noexcept {
-#if defined(__AVX2__)
-    __m256 acc = _mm256_setzero_ps();
-    const __m256i ones_16 = _mm256_set1_epi16(1);
-    for (std::size_t blk = 0; blk < num_blocks; ++blk) {
-        const __m256i qa = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(a[blk].qs));
-        const __m256i qb = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(b[blk].qs));
-        // Signed 8-bit x 8-bit dot product via sign trick + _mm256_maddubs_epi16:
-        // |qa| * sign(qb, qa) produces exact pairwise int16 sums of qa[i]*qb[i].
-        const __m256i abs_a = _mm256_sign_epi8(qa, qa);
-        const __m256i signed_b = _mm256_sign_epi8(qb, qa);
-        const __m256i prod16 = _mm256_maddubs_epi16(abs_a, signed_b);
-        const __m256i prod32 = _mm256_madd_epi16(prod16, ones_16);
-        const __m256 prod_f = _mm256_cvtepi32_ps(prod32);
-        const __m256 scale = _mm256_set1_ps(a[blk].scale * b[blk].scale);
-#if defined(__FMA__)
-        acc = _mm256_fmadd_ps(prod_f, scale, acc);
-#else
-        acc = _mm256_add_ps(acc, _mm256_mul_ps(prod_f, scale));
-#endif
-    }
-    alignas(32) float tmp[8];
-    _mm256_store_ps(tmp, acc);
-    return tmp[0] + tmp[1] + tmp[2] + tmp[3] + tmp[4] + tmp[5] + tmp[6] + tmp[7];
-#else
-    float total = 0.0f;
-    for (std::size_t blk = 0; blk < num_blocks; ++blk) {
-        std::int32_t isum = 0;
-        for (std::size_t i = 0; i < kQ8GroupSize; ++i) {
-            isum += static_cast<std::int32_t>(a[blk].qs[i]) *
-                    static_cast<std::int32_t>(b[blk].qs[i]);
-        }
-        total += static_cast<float>(isum) * (a[blk].scale * b[blk].scale);
-    }
-    return total;
-#endif
-}
-
 inline void axpy_f32(float alpha, const float* x, float* y, std::size_t n) noexcept {
 #if defined(__AVX2__)
     const __m256 va = _mm256_set1_ps(alpha);
@@ -219,29 +181,200 @@ void gemm_f32(const float* A,
     }
 }
 
+namespace {
+// ---------------------------------------------------------------------------
+// Q8_0 micro-kernel (Phase 2 tuning).
+//
+// Register blocking: an MR x NR tile of C is held in SIMD accumulators. For every
+// K-block the MR activation blocks are loaded once and reused across NR weight
+// rows, and each of the NR weight blocks is reused across MR activation rows,
+// cutting loads of A by ~NR and loads of B by ~MR versus the v0.1.0
+// one-dot-product-per-output loop. Software prefetch brings the next weight
+// blocks into L1 ahead of use.
+//
+// ISA selection (compile time, -march=native):
+//   * AVX-512-VNNI : vpdpbusd on 256-bit lanes (one uop dot product per block)
+//   * AVX2         : vpsignb/vpmaddubsw/vpmaddwd chain
+//   * scalar       : portable fallback
+// 256-bit lanes are used on purpose: one Q8_0 block is exactly 32 int8 values.
+// ---------------------------------------------------------------------------
+
+inline constexpr std::size_t kPrefetchBlocks = 6;
+
+inline void prefetch_block(const BlockQ8_0* p) noexcept {
+#if defined(__AVX2__) || defined(__AVX512F__)
+    _mm_prefetch(reinterpret_cast<const char*>(p), _MM_HINT_T0);
+#else
+    (void)p;
+#endif
+}
+
+#if defined(__AVX2__)
+// Horizontal sum of 8 float lanes.
+inline float hsum256(__m256 v) noexcept {
+    const __m128 lo = _mm256_castps256_ps128(v);
+    const __m128 hi = _mm256_extractf128_ps(v, 1);
+    __m128 s = _mm_add_ps(lo, hi);
+    s = _mm_add_ps(s, _mm_movehl_ps(s, s));
+    s = _mm_add_ss(s, _mm_shuffle_ps(s, s, 1));
+    return _mm_cvtss_f32(s);
+}
+
+// 32 signed int8 products reduced to 8 int32 lanes.
+inline __m256i dot_i8_block(__m256i qa, __m256i qb) noexcept {
+    // Signed x signed via the sign trick: |qa| (unsigned) * sign(qb, qa).
+    // Q8_0 quantization clamps to [-127, 127], so |qa| never hits -128.
+    const __m256i abs_a = _mm256_sign_epi8(qa, qa);
+    const __m256i signed_b = _mm256_sign_epi8(qb, qa);
+#if defined(__AVXVNNI__) || (defined(__AVX512VNNI__) && defined(__AVX512VL__))
+    return _mm256_dpbusd_epi32(_mm256_setzero_si256(), abs_a, signed_b);
+#else
+    const __m256i prod16 = _mm256_maddubs_epi16(abs_a, signed_b);
+    return _mm256_madd_epi16(prod16, _mm256_set1_epi16(1));
+#endif
+}
+
+inline __m256i load_qs(const BlockQ8_0& b) noexcept {
+    return _mm256_loadu_si256(reinterpret_cast<const __m256i*>(b.qs));
+}
+
+inline __m256 fmadd_compat(__m256 a, __m256 b, __m256 c) noexcept {
+#if defined(__FMA__)
+    return _mm256_fmadd_ps(a, b, c);
+#else
+    return _mm256_add_ps(c, _mm256_mul_ps(a, b));
+#endif
+}
+
+// MR x NR micro-kernel. MR, NR are compile-time tile sizes (<= 4).
+template <int MR, int NR>
+inline void gemm_q8_tile(const BlockQ8_0* const* a_rows,
+                         const BlockQ8_0* const* b_rows,
+                         float* const* c_rows,
+                         std::size_t n0,
+                         std::size_t nb) noexcept {
+    __m256 acc[MR][NR];
+    for (int i = 0; i < MR; ++i) {
+        for (int j = 0; j < NR; ++j) {
+            acc[i][j] = _mm256_setzero_ps();
+        }
+    }
+    for (std::size_t blk = 0; blk < nb; ++blk) {
+        __m256i va[MR];
+        __m256 sa[MR];
+        for (int i = 0; i < MR; ++i) {
+            va[i] = load_qs(a_rows[i][blk]);
+            sa[i] = _mm256_set1_ps(a_rows[i][blk].scale);
+        }
+        for (int j = 0; j < NR; ++j) {
+            const BlockQ8_0& wb = b_rows[j][blk];
+            if (blk + kPrefetchBlocks < nb) {
+                prefetch_block(&b_rows[j][blk + kPrefetchBlocks]);
+            }
+            const __m256i vb = load_qs(wb);
+            const __m256 sb = _mm256_set1_ps(wb.scale);
+            for (int i = 0; i < MR; ++i) {
+                const __m256 p = _mm256_cvtepi32_ps(dot_i8_block(va[i], vb));
+                acc[i][j] = fmadd_compat(p, _mm256_mul_ps(sa[i], sb), acc[i][j]);
+            }
+        }
+    }
+    for (int i = 0; i < MR; ++i) {
+        for (int j = 0; j < NR; ++j) {
+            c_rows[i][n0 + static_cast<std::size_t>(j)] = hsum256(acc[i][j]);
+        }
+    }
+}
+#endif  // __AVX2__
+
+inline float dot_q8_0_scalar(const BlockQ8_0* a, const BlockQ8_0* b, std::size_t num_blocks) noexcept {
+    float total = 0.0f;
+    for (std::size_t blk = 0; blk < num_blocks; ++blk) {
+        std::int32_t isum = 0;
+        for (std::size_t i = 0; i < kQ8GroupSize; ++i) {
+            isum += static_cast<std::int32_t>(a[blk].qs[i]) *
+                    static_cast<std::int32_t>(b[blk].qs[i]);
+        }
+        total += static_cast<float>(isum) * (a[blk].scale * b[blk].scale);
+    }
+    return total;
+}
+
+
+}
+
+const char* q8_kernel_isa() noexcept {
+#if defined(__AVX2__) && (defined(__AVXVNNI__) || (defined(__AVX512VNNI__) && defined(__AVX512VL__)))
+    return "avx2+vnni";
+#elif defined(__AVX2__)
+    return "avx2";
+#else
+    return "scalar";
+#endif
+}
+
 void gemm_q8_0(const float* A,
                const BlockQ8_0* B_q8,
                float* C,
                std::size_t M,
                std::size_t N,
                std::size_t K) noexcept {
-    const std::size_t blocks_per_row = K / kQ8GroupSize;
-    std::vector<BlockQ8_0> a_q8(M * blocks_per_row);
+    const std::size_t nb = K / kQ8GroupSize;
+    if (M == 0 || N == 0) {
+        return;
+    }
+    // Reused per-thread scratch avoids a heap allocation on every GEMM call.
+    thread_local std::vector<BlockQ8_0> a_q8;
+    a_q8.resize(M * nb);
     for (std::size_t m = 0; m < M; ++m) {
-        quantize_q8_0(A + m * K, a_q8.data() + m * blocks_per_row, K);
+        quantize_q8_0(A + m * K, a_q8.data() + m * nb, K);
     }
 
-    constexpr std::size_t kTileN = 8;
-    for (std::size_t m = 0; m < M; ++m) {
-        const BlockQ8_0* a_row = a_q8.data() + m * blocks_per_row;
-        float* c_row = C + m * N;
-        for (std::size_t n0 = 0; n0 < N; n0 += kTileN) {
-            const std::size_t n_end = std::min(n0 + kTileN, N);
-            for (std::size_t n = n0; n < n_end; ++n) {
-                c_row[n] = dot_q8_0(a_row, B_q8 + n * blocks_per_row, blocks_per_row);
-            }
+#if defined(__AVX2__)
+    constexpr std::size_t kMR = 4;
+    constexpr std::size_t kNR = 4;
+    std::size_t m = 0;
+    for (; m + kMR <= M; m += kMR) {
+        const BlockQ8_0* a_rows[kMR];
+        float* c_rows[kMR];
+        for (std::size_t i = 0; i < kMR; ++i) {
+            a_rows[i] = a_q8.data() + (m + i) * nb;
+            c_rows[i] = C + (m + i) * N;
+        }
+        std::size_t n = 0;
+        for (; n + kNR <= N; n += kNR) {
+            const BlockQ8_0* b_rows[kNR] = {B_q8 + (n + 0) * nb, B_q8 + (n + 1) * nb,
+                                            B_q8 + (n + 2) * nb, B_q8 + (n + 3) * nb};
+            gemm_q8_tile<4, 4>(a_rows, b_rows, c_rows, n, nb);
+        }
+        for (; n < N; ++n) {
+            const BlockQ8_0* b_rows[1] = {B_q8 + n * nb};
+            gemm_q8_tile<4, 1>(a_rows, b_rows, c_rows, n, nb);
         }
     }
+    for (; m < M; ++m) {
+        const BlockQ8_0* a_rows[1] = {a_q8.data() + m * nb};
+        float* c_rows[1] = {C + m * N};
+        std::size_t n = 0;
+        for (; n + kNR <= N; n += kNR) {
+            const BlockQ8_0* b_rows[kNR] = {B_q8 + (n + 0) * nb, B_q8 + (n + 1) * nb,
+                                            B_q8 + (n + 2) * nb, B_q8 + (n + 3) * nb};
+            gemm_q8_tile<1, 4>(a_rows, b_rows, c_rows, n, nb);
+        }
+        for (; n < N; ++n) {
+            const BlockQ8_0* b_rows[1] = {B_q8 + n * nb};
+            gemm_q8_tile<1, 1>(a_rows, b_rows, c_rows, n, nb);
+        }
+    }
+#else
+    for (std::size_t m = 0; m < M; ++m) {
+        const BlockQ8_0* a_row = a_q8.data() + m * nb;
+        float* c_row = C + m * N;
+        for (std::size_t n = 0; n < N; ++n) {
+            c_row[n] = dot_q8_0_scalar(a_row, B_q8 + n * nb, nb);
+        }
+    }
+#endif
 }
 
 bool paged_attention_f32(const float* query,
