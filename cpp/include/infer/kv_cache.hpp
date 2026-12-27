@@ -97,6 +97,13 @@ public:
                   const float* k_vec,
                   const float* v_vec);
 
+    // Returns the number of leading prompt tokens whose full KV blocks are already populated
+    // and safe to skip during prefill (always a multiple of block_size_tokens).
+    [[nodiscard]] std::size_t ready_prefix_tokens(std::uint64_t seq_id) const;
+
+    // Marks all full blocks covering [0, num_tokens_computed) as having valid KV entries.
+    void mark_kv_ready(std::uint64_t seq_id, std::size_t num_tokens_computed);
+
     // Copies the sequence's physical block table and token length for lock-free attention reads.
     bool get_block_table(std::uint64_t seq_id,
                          std::vector<std::uint32_t>& out_blocks,
@@ -152,6 +159,7 @@ private:
         std::vector<std::int32_t> prefix_tokens;
         std::list<std::uint32_t>::iterator lru_it;
         RadixNode* radix_node = nullptr;
+        bool kv_ready = false;
     };
 
     struct SequenceState {

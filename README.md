@@ -445,3 +445,51 @@ Across all 120 measured rounds: 1,043,551 successful requests, 0 client errors, 
 - Synthetic deterministic Q8_0 weights and a simple word tokenizer: results describe the serving/scheduling/KV path, not real-model or GPU performance.
 - SSE streaming responses close the connection after `[DONE]`, so these numbers are not directly comparable with the keep-alive, non-streaming tables above.
 - io_uring and SQPOLL were both available on this kernel; SQPOLL is not part of the Phase 5 matrix.
+
+---
+
+## Phase 6: Real Pretrained LLM Integration (SmolLM2-135M) & True Prefix-Cache Skipping (v0.6.0)
+
+Phase 6 closes the two biggest gaps left after Phase 5: running a **real pretrained open-weight decoder-only LLM** loaded via the repo's zero-copy `SafetensorsFile` reader, and making RadixTree prefix-cache hits **actually skip prefill recomputation** instead of only reusing KV block memory.
+
+### 1. Real Model & Tokenizer Architecture
+- **Model**: [HuggingFaceTB/SmolLM2-135M](https://huggingface.co/HuggingFaceTB/SmolLM2-135M) (Apache-2.0, `LlamaForCausalLM`: 30 layers, `hidden_size=576`, `intermediate_size=1536`, 9 Q heads / 3 KV heads 3:1 GQA, `head_dim=64`, `vocab_size=49152`, `rms_norm_eps=1e-5`, `rope_theta=100000`, tied LM head, 257 MB BF16 safetensors).
+- **Zero-dependency ByteLevel BPE Tokenizer** (`cpp/include/infer/tokenizer.hpp`, `cpp/src/tokenizer.cpp`): loads Hugging Face `tokenizer.json` directly, implementing `Digits(individual_digits=true)`, GPT-2 regex pre-tokenization, byte-to-unicode mapping, BPE rank merges, and special/added tokens.
+- **Llama Transformer Engine** (`cpp/include/infer/llama_model.hpp`, `cpp/src/llama_model.cpp`): loads BF16/F16/F32 tensors through `SafetensorsFile::open()` (POSIX `mmap`), implements RMSNorm, half-split RoPE, GQA Paged Attention over `PagedKVCache`, SwiGLU MLP, tied LM head, batched prefill GEMM, row-parallel multi-threading (`--threads`), and selectable `--quant f32|q8_0`.
+- **CLI & Server**:
+  ```bash
+  ./scripts/download_model.sh                          # downloads SmolLM2-135M into models/ (gitignored)
+  ./build-release/infer_server --model-dir models/SmolLM2-135M --quant q8_0 --threads 8 --port 8080
+  ```
+  Synthetic Q8_0 benchmark mode remains the default when `--model-dir` is omitted.
+
+### 2. Reference Accuracy vs. Hugging Face Transformers (FP32)
+Verified with `scripts/verify_reference.py` against `transformers 5.27.1` / `torch 2.16.0+cpu` on 4 prompts (including digits, contractions, and multiline/tab text) plus perplexity on a 168-token public-domain passage (Gettysburg Address):
+
+| Mode | Tokenizer Exact Match | Logits Max Abs Err | Logits Min Cosine | Greedy Match (4×24 tok) | Gettysburg PPL (168 tok) |
+|---|---:|---:|---:|---:|---:|
+| Hugging Face FP32 (ref) | — | 0 | 1.00000000 | 96 / 96 | 9.7501 |
+| `infer-runtime` **F32** | **100% (4/4)** | **3.7e-5** | **0.99999988** | **96 / 96 (100%)** | **9.7502** (`Δ = 0.0001`) |
+| `infer-runtime` **Q8_0** | **100% (4/4)** | 0.7349 | 0.99902743 | 75 / 96 | **9.8538** (`Δ = +0.1037`) |
+
+Sample greedy completion (`SmolLM2-135M`, F32):
+- Prompt: `"In computer science, a hash table is a data structure that"`
+- Output: `" stores a set of keys and their associated values. The key is the unique identifier for each element in the set, while"`
+
+### 3. True Prefix-Cache Skipping & Measured Speedup
+- `PagedKVCache` now tracks per-physical-block `kv_ready` state (reset on fresh allocation/eviction, set via `mark_kv_ready()` after KV writes and on `swap_in_sequence()`) and exposes `ready_prefix_tokens(seq_id)`.
+- `ContinuousScheduler` queries `ready_prefix_tokens(seq_id)` before prefill and only runs the model on the uncached suffix `[start_pos, n)`. When 100% of the prompt is already cached (`cached == n`), it sets `start_pos = n - 1` and `write_kv = false` so logits for the last token are computed without mutating shared cached KV blocks.
+- Skipped tokens are tracked in `infer_prefix_skipped_tokens_total` (`/v1/metrics`) and `usage.cached_prompt_tokens` (`/v1/completions`).
+
+Measured via `./build-release/bench_real_model --mode bench_prefix --threads 8` (6 requests sharing a 128-token system prefix out of 885 total prompt tokens, 16 generated tokens each; 768/885 = **86.8%** prompt tokens skipped):
+
+| Mode | Prefix Cache | Skipped Tokens | Mean TTFT | TTFT Speedup | Mean Latency | Gen Throughput | Exact Match |
+|---|---|---:|---:|---:|---:|---:|---:|
+| **F32** | OFF | 0 / 885 | 322.52 ms | 1.00× | 607.05 ms | 26.32 tok/s | — |
+| **F32** | **ON (Radix)** | **768 / 885** | **86.77 ms** | **3.72× (-73.1%)** | **361.69 ms** | **44.14 tok/s (+67.7%)** | **YES (100%)** |
+| **Q8_0** | OFF | 0 / 885 | 184.12 ms | 1.00× | 338.50 ms | 47.16 tok/s | — |
+| **Q8_0** | **ON (Radix)** | **768 / 885** | **44.81 ms** | **4.11× (-75.7%)** | **187.58 ms** | **84.96 tok/s (+80.2%)** | **YES (100%)** |
+
+### 4. Verification & Honest Limitations
+- **Verification**: Release (0 warnings under `-Wall -Wextra -Wpedantic`), **ASan+UBSan**, and **TSan** all pass 29/29 tests including `test_prefix_skipping_synthetic_equivalence` (partial hit, 100% full-prompt hit, 4-thread concurrency, eviction, Recompute & SwapOut preemption) and `test_real_model_smollm2_end_to_end` (auto-skips cleanly when weights are absent); `pybind11` module and `inferctl` (`go vet`, `go test -race`) pass.
+- **Current limitations**: CPU-only execution (no CUDA/GPU backend yet); greedy argmax decoding only (no temperature/top-p/top-k sampling yet); batched prefill GEMM operates within a single sequence rather than fusing decode steps across multiple concurrent sequences into a single batched GEMM.

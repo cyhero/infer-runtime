@@ -171,6 +171,7 @@ public:
     ShardedCounter requests_completed;
     ShardedCounter requests_failed;
     ShardedCounter prompt_tokens_total;
+    ShardedCounter prefix_skipped_tokens_total;
     ShardedCounter generated_tokens_total;
     ShardedCounter scheduler_steps_total;
     ShardedCounter preemptions_total;
@@ -199,6 +200,8 @@ public:
             << "infer_requests_completed_total " << requests_completed.load() << "\n"
             << "infer_requests_failed_total " << requests_failed.load() << "\n"
             << "infer_prompt_tokens_total " << prompt_tokens_total.load() << "\n"
+            << "# TYPE infer_prefix_skipped_tokens_total counter\n"
+            << "infer_prefix_skipped_tokens_total " << prefix_skipped_tokens_total.load() << "\n"
             << "infer_generated_tokens_total " << generated_tokens_total.load() << "\n"
             << "infer_scheduler_steps_total " << scheduler_steps_total.load() << "\n"
             << "infer_preemptions_total " << preemptions_total.load() << "\n"
@@ -230,6 +233,7 @@ public:
             << ",\"requests_completed\":" << requests_completed.load()
             << ",\"requests_failed\":" << requests_failed.load()
             << ",\"prompt_tokens_total\":" << prompt_tokens_total.load()
+            << ",\"prefix_skipped_tokens_total\":" << prefix_skipped_tokens_total.load()
             << ",\"generated_tokens_total\":" << generated_tokens_total.load()
             << ",\"scheduler_steps_total\":" << scheduler_steps_total.load()
             << ",\"preemptions_total\":" << preemptions_total.load()

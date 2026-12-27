@@ -386,3 +386,51 @@ scripts/stress_matrix.sh
 - 使用确定性的合成 Q8_0 权重与简单分词器：结果反映的是服务、调度与 KV 路径性能，而非真实模型或 GPU 性能。
 - SSE 流式响应在 `[DONE]` 后关闭连接，因此这些数据与上文基于 keep-alive 的非流式表格不能直接比较。
 - 本内核上 io_uring 与 SQPOLL 均可用；SQPOLL 未纳入 Phase 5 矩阵。
+
+---
+
+## Phase 6：真实预训练小模型接入（SmolLM2-135M）与真正的前缀缓存跳过重算（v0.6.0）
+
+Phase 6 补齐了 Phase 5 留下的两个核心短板：通过仓库自研零拷贝 `SafetensorsFile` 读取器运行**真实预训练开源 Decoder-Only LLM**，并让 RadixTree 前缀缓存命中时**真正跳过已缓存前缀的 prefill 计算**（而不仅仅是复用 KV 块内存）。
+
+### 1. 真实模型与分词器实现
+- **模型**：[HuggingFaceTB/SmolLM2-135M](https://huggingface.co/HuggingFaceTB/SmolLM2-135M)（Apache-2.0，`LlamaForCausalLM`：30 层、`hidden_size=576`、`intermediate_size=1536`、9 Q 头 / 3 KV 头 3:1 GQA、`head_dim=64`、`vocab_size=49152`、`rms_norm_eps=1e-5`、`rope_theta=100000`、共享词嵌入 LM Head，257 MB BF16 safetensors）。
+- **零依赖 ByteLevel BPE 分词器**（`cpp/include/infer/tokenizer.hpp`、`cpp/src/tokenizer.cpp`）：直接解析 Hugging Face `tokenizer.json`，完整支持 `Digits(individual_digits=true)`、GPT-2 正则预分词、字节到 Unicode 映射、BPE 合并及特殊 token。
+- **Llama 架构前向引擎**（`cpp/include/infer/llama_model.hpp`、`cpp/src/llama_model.cpp`）：通过 `SafetensorsFile::open()`（POSIX `mmap`）加载 BF16/F16/F32 权重，实现 RMSNorm、半拆分 RoPE、基于 `PagedKVCache` 的 GQA Paged Attention、SwiGLU MLP、共享 LM Head、prefill 批量 GEMM、多线程并行投影（`--threads`）以及 `--quant f32|q8_0` 两种精度模式。
+- **运行方式**：
+  ```bash
+  ./scripts/download_model.sh                          # 下载 SmolLM2-135M 至 models/（已加入 .gitignore）
+  ./build-release/infer_server --model-dir models/SmolLM2-135M --quant q8_0 --threads 8 --port 8080
+  ```
+  不传 `--model-dir` 时仍默认使用合成 Q8_0 压测模式，保持向后兼容。
+
+### 2. 与 Hugging Face Transformers（FP32）参考精度对比
+通过 `scripts/verify_reference.py` 与 `transformers 5.27.1` / `torch 2.16.0+cpu` 对比 4 条提示词（含数字、缩写、多行与制表符）以及 168-token 公共领域文本（葛底斯堡演说）的困惑度（Perplexity）：
+
+| 模式 | 分词 ID 完全一致 | Logits 最大绝对误差 | Logits 最小余弦相似度 | 贪心生成一致（4×24 tok） | 困惑度 PPL（168 tok） |
+|---|---:|---:|---:|---:|---:|
+| Hugging Face FP32（参考） | — | 0 | 1.00000000 | 96 / 96 | 9.7501 |
+| `infer-runtime` **F32** | **100% (4/4)** | **3.7e-5** | **0.99999988** | **96 / 96 (100%)** | **9.7502**（`Δ = 0.0001`） |
+| `infer-runtime` **Q8_0** | **100% (4/4)** | 0.7349 | 0.99902743 | 75 / 96 | **9.8538**（`Δ = +0.1037`） |
+
+实测贪心续写示例（`SmolLM2-135M`，F32）：
+- 输入：`"In computer science, a hash table is a data structure that"`
+- 输出：`" stores a set of keys and their associated values. The key is the unique identifier for each element in the set, while"`
+
+### 3. 真正的前缀缓存跳过重算与实测加速
+- `PagedKVCache` 新增物理块级 `kv_ready` 状态（新分配/淘汰时清零，KV 写入后经 `mark_kv_ready()` 置位，`swap_in_sequence()` 恢复时同步置位），并提供 `ready_prefix_tokens(seq_id)`。
+- `ContinuousScheduler` 在 prefill 前查询已就绪前缀长度，只对未命中后缀 `[start_pos, n)` 执行前向计算；当整个 prompt 100% 命中缓存（`cached == n`）时，仅以 `write_kv = false` 重算最后一个 token 获取 logits，绝不覆盖共享的已缓存 KV 块。
+- 跳过的 token 数实时计入 `infer_prefix_skipped_tokens_total`（`/v1/metrics`）和 `usage.cached_prompt_tokens`（`/v1/completions`）。
+
+在 `./build-release/bench_real_model --mode bench_prefix --threads 8` 上实测（6 个请求共享 128-token 系统前缀，总 prompt 885 tokens，每请求生成 16 tokens；跳过 768/885 = **86.8%** prompt 计算）：
+
+| 模式 | 前缀缓存 | 跳过 Token 数 | 平均 TTFT | TTFT 加速 | 平均总延迟 | 生成吞吐 | 与无缓存输出一致 |
+|---|---|---:|---:|---:|---:|---:|---:|
+| **F32** | 关闭 | 0 / 885 | 322.52 ms | 1.00× | 607.05 ms | 26.32 tok/s | — |
+| **F32** | **开启（Radix）** | **768 / 885** | **86.77 ms** | **3.72× (-73.1%)** | **361.69 ms** | **44.14 tok/s (+67.7%)** | **YES (100%)** |
+| **Q8_0** | 关闭 | 0 / 885 | 184.12 ms | 1.00× | 338.50 ms | 47.16 tok/s | — |
+| **Q8_0** | **开启（Radix）** | **768 / 885** | **44.81 ms** | **4.11× (-75.7%)** | **187.58 ms** | **84.96 tok/s (+80.2%)** | **YES (100%)** |
+
+### 4. 验证结果与客观局限
+- **测试验证**：Release（`-Wall -Wextra -Wpedantic` 零警告）、**ASan+UBSan**、**TSan** 下全部 29 项测试 100% 通过，覆盖部分命中、100% 全量命中、4 线程并发、LRU 淘汰与 Recompute/SwapOut 抢占下的输出等价性，以及真实 SmolLM2-135M 端到端 HTTP 推理（无权重时自动干净跳过）；`pybind11` 与 `inferctl`（`go vet`、`go test -race`）全部通过。
+- **当前局限**：目前为纯 CPU 后端（尚未接入 CUDA/GPU）；仅实现贪心 argmax 解码（尚未实现 temperature/top-p/top-k 采样）；批量 GEMM 目前作用于单序列 prefill，尚未将多并发序列的 decode 步合并为跨序列批量 GEMM。

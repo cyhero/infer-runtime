@@ -220,6 +220,11 @@ bool InferenceServer::start() {
         bound_port_ = ntohs(actual.sin_port);
     }
 
+    if (!scheduler_.model_load_error().empty()) {
+        std::cerr << "[infer_server] " << scheduler_.model_load_error() << "\n";
+        return false;
+    }
+
     wakeup_fd_ = ::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
     if (wakeup_fd_ < 0) {
         return false;
@@ -628,7 +633,11 @@ void InferenceServer::dispatch_http_request(Connection& conn,
             << "\",\"uptime_ms\":" << up_ms
             << ",\"active_sequences\":" << scheduler_.active_sequences()
             << ",\"kv_blocks_used\":" << kv_s.active_blocks
-            << ",\"kv_blocks_total\":" << kv_s.total_blocks << "}";
+            << ",\"kv_blocks_total\":" << kv_s.total_blocks
+            << ",\"model\":\"" << (scheduler_.has_real_model()
+                                      ? ("llama/" + scheduler_.model()->quant_mode_name())
+                                      : std::string("synthetic"))
+            << "\"}";
         conn.write_buf += build_http_response(200, "OK", "application/json", oss.str(), conn.keep_alive);
         conn.close_after_write = !conn.keep_alive;
         handle_write(conn.fd);
@@ -739,8 +748,10 @@ void InferenceServer::dispatch_http_request(Connection& conn,
             auto tok_cnt = std::make_shared<std::size_t>(0);
             const auto req_start = std::chrono::steady_clock::now();
             const std::size_t prompt_toks = scheduler_.tokenize(req->prompt).size();
+            const bool real_model = scheduler_.has_real_model();
+            const InferenceRequest* req_raw = req.get();
 
-            req->on_token = [this, fd, generation, keep_alive, text_acc, tok_cnt, req_start, prompt_toks](
+            req->on_token = [this, fd, generation, keep_alive, text_acc, tok_cnt, req_start, prompt_toks, real_model, req_raw](
                                 std::int32_t /*tok*/,
                                 const std::string& text,
                                 bool is_final,
@@ -752,7 +763,7 @@ void InferenceServer::dispatch_http_request(Connection& conn,
                     enqueue_write(fd, generation, resp, true, !keep_alive);
                     return;
                 }
-                if (!text_acc->empty()) {
+                if (!real_model && !text_acc->empty()) {
                     text_acc->push_back(' ');
                 }
                 *text_acc += text;
@@ -764,6 +775,7 @@ void InferenceServer::dispatch_http_request(Connection& conn,
                     std::ostringstream j;
                     j << "{\"object\":\"text_completion\",\"text\":\"" << json_escape(*text_acc)
                       << "\",\"usage\":{\"prompt_tokens\":" << prompt_toks
+                      << ",\"cached_prompt_tokens\":" << req_raw->cached_prompt_tokens
                       << ",\"completion_tokens\":" << *tok_cnt
                       << "},\"latency_us\":" << lat_us << "}";
                     if (cfg_.log_json) {

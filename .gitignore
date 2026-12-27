@@ -14,3 +14,4 @@ __pycache__/
 .DS_Store
 build-fuzz/
 bench/results/prompts/
+models/

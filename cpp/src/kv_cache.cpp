@@ -139,6 +139,7 @@ std::uint32_t PagedKVCache::acquire_physical_block_locked() {
         meta_[idx].content_hash = 0;
         meta_[idx].in_lru = false;
         meta_[idx].radix_node = nullptr;
+        meta_[idx].kv_ready = false;
         return idx;
     }
 
@@ -157,6 +158,7 @@ std::uint32_t PagedKVCache::acquire_physical_block_locked() {
         m.in_prefix_cache = false;
         m.content_hash = 0;
         m.in_lru = false;
+        m.kv_ready = false;
         m.ref_count = 1;
 
         if (radix_evictable_blocks_ > 0) {
@@ -199,6 +201,7 @@ std::uint32_t PagedKVCache::acquire_physical_block_locked() {
         m.content_hash = 0;
     }
     m.radix_node = nullptr;
+    m.kv_ready = false;
     m.ref_count = 1;
     ++lru_evictions_;
     return idx;
@@ -612,6 +615,9 @@ bool PagedKVCache::swap_in_sequence(std::uint64_t seq_id, const SwappedSequence&
         std::memcpy(pool_.block_ptr(phys_id),
                     in.kv_data.data() + i * floats_per_block_,
                     floats_per_block_ * sizeof(float));
+        if ((i + 1) * cfg_.block_size_tokens <= seq.tokens.size()) {
+            meta_[phys_id].kv_ready = true;
+        }
         seq.blocks.push_back(phys_id);
     }
 
@@ -655,6 +661,40 @@ bool PagedKVCache::write_kv(std::uint64_t seq_id,
     std::memcpy(k_dst, k_vec, cfg_.head_dim * sizeof(float));
     std::memcpy(v_dst, v_vec, cfg_.head_dim * sizeof(float));
     return true;
+}
+
+std::size_t PagedKVCache::ready_prefix_tokens(std::uint64_t seq_id) const {
+    std::lock_guard<std::mutex> lock(mu_);
+    auto it = sequences_.find(seq_id);
+    if (it == sequences_.end()) {
+        return 0;
+    }
+    const auto& seq = it->second;
+    const std::size_t bs = cfg_.block_size_tokens;
+    const std::size_t num_full = seq.tokens.size() / bs;
+    std::size_t ready_blocks = 0;
+    for (std::size_t b = 0; b < num_full && b < seq.blocks.size(); ++b) {
+        if (!meta_[seq.blocks[b]].kv_ready) {
+            break;
+        }
+        ++ready_blocks;
+    }
+    return ready_blocks * bs;
+}
+
+void PagedKVCache::mark_kv_ready(std::uint64_t seq_id, std::size_t num_tokens_computed) {
+    std::lock_guard<std::mutex> lock(mu_);
+    auto it = sequences_.find(seq_id);
+    if (it == sequences_.end()) {
+        return;
+    }
+    const auto& seq = it->second;
+    const std::size_t bs = cfg_.block_size_tokens;
+    const std::size_t valid_tokens = std::min(num_tokens_computed, seq.tokens.size());
+    const std::size_t num_full = valid_tokens / bs;
+    for (std::size_t b = 0; b < num_full && b < seq.blocks.size(); ++b) {
+        meta_[seq.blocks[b]].kv_ready = true;
+    }
 }
 
 bool PagedKVCache::get_block_table(std::uint64_t seq_id,
