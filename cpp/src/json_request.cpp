@@ -301,6 +301,7 @@ public:
                     out_.has_prompt = true;
                     out_.prompt.clear();
                     if (pos_ < s_.size() && s_[pos_] == '"') {
+                        out_.prompt_is_string = true;
                         if (!parse_string(&out_.prompt)) return false;
                     } else {
                         out_.prompt.clear();

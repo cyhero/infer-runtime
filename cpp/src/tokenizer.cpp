@@ -1,6 +1,7 @@
 #include "infer/tokenizer.hpp"
 
 #include <algorithm>
+#include <cstdint>
 #include <cctype>
 #include <fstream>
 #include <limits>
@@ -9,6 +10,12 @@
 namespace infer {
 
 namespace {
+
+// Upper bound on token ids accepted from tokenizer.json. Real vocabularies are
+// well below this (SmolLM2: 49152); the bound stops a hostile id such as 1e11
+// from forcing a gigantic id_to_token_ resize (allocation failure / abort).
+constexpr std::int64_t kMaxTokenizerTokenId = 1 << 21;
+
 
 std::string encode_utf8(std::uint32_t cp) {
     std::string out;
@@ -200,12 +207,31 @@ public:
             err = "invalid integer";
             return false;
         }
-        std::int64_t val = 0;
+        // Accumulate in unsigned arithmetic and reject values that do not fit in
+        // int64_t instead of overflowing (undefined behaviour for signed types).
+        std::uint64_t val = 0;
+        bool overflow = false;
         while (pos_ < src_.size() && src_[pos_] >= '0' && src_[pos_] <= '9') {
-            val = val * 10 + (src_[pos_] - '0');
+            const auto digit = static_cast<std::uint64_t>(src_[pos_] - '0');
+            if (val > (std::numeric_limits<std::uint64_t>::max() - digit) / 10) {
+                overflow = true;
+            } else {
+                val = val * 10 + digit;
+            }
             ++pos_;
         }
-        out = neg ? -val : val;
+        const std::uint64_t limit = neg ? (std::uint64_t{1} << 63)
+                                        : static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max());
+        if (overflow || val > limit) {
+            err = "integer out of range";
+            return false;
+        }
+        if (neg) {
+            out = (val == (std::uint64_t{1} << 63)) ? std::numeric_limits<std::int64_t>::min()
+                                                   : -static_cast<std::int64_t>(val);
+        } else {
+            out = static_cast<std::int64_t>(val);
+        }
         return true;
     }
 
@@ -406,6 +432,10 @@ bool BpeTokenizer::load_from_file(const std::string& path, std::string& err) {
                                 if (ak == "id") {
                                     std::int64_t v = 0;
                                     if (!cur.parse_int(v, err)) return false;
+                                    if (v > kMaxTokenizerTokenId) {
+                                        err = "added_tokens id out of range";
+                                        return false;
+                                    }
                                     at.id = static_cast<std::int32_t>(v);
                                 } else if (ak == "content") {
                                     if (!cur.parse_string(at.content, err)) return false;
@@ -453,6 +483,10 @@ bool BpeTokenizer::load_from_file(const std::string& path, std::string& err) {
                                     if (!cur.parse_string(tok, err)) return false;
                                     if (!cur.consume(':')) { err = "expected ':' in vocab"; return false; }
                                     if (!cur.parse_int(id, err)) return false;
+                                    if (id > kMaxTokenizerTokenId) {
+                                        err = "vocab token id out of range";
+                                        return false;
+                                    }
                                     if (id >= 0) {
                                         const auto uid = static_cast<std::size_t>(id);
                                         if (uid >= id_to_token_.size()) {

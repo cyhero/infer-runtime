@@ -535,3 +535,59 @@ v0.7.0 的热点是线性投影（约占各阶段 70-85%）；prefill 中 `paged
 - **验证**：全新 Release 构建（`-Wall -Wextra -Wpedantic`，0 警告）；Release、ASan+UBSan、TSan 下 35 项 C++ 测试全部通过；`pybind11` 导入、`tools/inferctl` 的 `go vet` 与 `go test -race ./...` 通过。
 - **TSan 耗时**：完整 TSan 测试在 v0.7.0（453 s）与本版本（450-451 s）都约需 450 s 墙钟时间，因为 sanitizer 构建关闭了 `-march=native`（标量内核）且 TSan 会插桩真实模型测试。测试能正常完成并通过；stdout 重定向到文件时为块缓冲，运行中看起来可能像卡住。未发现死锁或数据竞争，也没有缩减测试负载。
 - **局限**：纯 CPU；单序列 decode 没有明显加速；未改动权重打包与线程池唤醒开销；每次调用的临时激活缓冲仍存在（实测 ≤ 0.5%）；本版本未加入真实模型的 Q4_0 / 混合精度；已知的 SSE 停止序列前缀泄漏留待 Phase 9。
+
+
+## Phase 9：真实模型健壮性与服务报告（v0.9.0）
+
+Phase 9 加固 SmolLM2 真实模型路径，修复调度器忙循环和断连后继续生成的问题，阻止停止序列的部分前缀泄漏到 SSE 流，通过 pybind11 暴露真实模型，并给出实测服务延迟。
+
+### 1. 加固
+- **畸形 `tokenizer.json`**：token id 改为带溢出检查的无符号累加（此前超长数字串会发生有符号溢出，属于未定义行为），大于 2^21 的 id 在触发巨大的 `id_to_token_` 扩容前被拒绝。
+- **畸形 `config.json`**：根节点必须是 JSON 对象，并通过严格的 RFC 8259 语法检查（尾部垃圾、`NaN`、截断都会被拒绝）。整数字段必须是范围内的整数；`bos_token_id`/`eos_token_id` 必须在 `[0, vocab_size)`；`head_dim` 必须为偶数。
+- **张量形状**：逐个权重检查精确形状，元素个数相同但被转置的张量会被拒绝。
+- **RoPE 上下文**：RoPE 表此前只覆盖 4096 个位置并截断之后的位置；现在覆盖配置的 `max_position_embeddings`（SmolLM2 为 8192）。
+- **请求**：非字符串 prompt 和非法 UTF-8（过长编码、代理项、截断序列）返回 HTTP 400。非法采样参数原本就会被拒绝，本次补充了回归测试。
+- **超长 prompt**：所需 KV 块超过池容量（或超过模型上下文）的 prompt 返回 HTTP 400 `prompt too long`，不再被无限重试。
+- **断连**：客户端在生成过程中断开时，请求在下一个调度步被取消并释放 KV 块（epoll 与 io_uring）。
+- **模糊测试**：`cpp/fuzz/fuzz_tokenizer.cpp` 与 `cpp/fuzz/fuzz_model_config.cpp`（libFuzzer + ASan + UBSan）。
+
+### 2. 发现并修复的问题
+- **无法服务的 prompt 导致调度器忙循环**：准入逻辑对大于 KV 池的 prompt 每轮都重试 `allocate_sequence`，调度线程占满一个核，之后的请求全部挂起。问题来自先前运行遗留的服务进程（pid 896407，端口 18090）：5 秒内 501 个 CPU tick，调度线程采样位于 `PagedKVCache::allocate_sequence` 中反复分配并回滚；该进程上的后续请求一直没有响应。用该二进制的副本加重现：约 6000 token 的 prompt 之后为 501 tick / 5 秒，后续请求超时。修复后同样的 prompt 约 11 ms 返回 400，后续请求成功，空闲服务 10 秒内使用 6 个 CPU tick（约单核 0.6%）。另加一道保护：没有运行中序列时若分配失败，直接让等待中的请求失败。
+- **io_uring 非流式断连**：io_uring 把生成期间的对端关闭当作半关闭，继续解码。非流式客户端断开后，进程在 2 秒窗口内使用 594 个 CPU tick；流式断连原本会在发送失败时被发现。现在 io_uring 与 epoll 一样关闭连接并取消请求。副作用（与 epoll 一致）：等待响应时只关闭写端的客户端也会被视为断开。
+- **SSE 停止序列泄漏**：多 token 停止串的部分前缀可能在停止串完成前被流出，且调度器截断了最后一个 token 片段，导致累积文本丢失停止串。现在流式输出会扣留任何构成停止序列真前缀的后缀（以及不完整的结尾 UTF-8），仅在停止串未完成或生成结束时才发出。
+
+### 3. Python
+```python
+import infer_runtime as ir
+m = ir.RealModel("models/SmolLM2-135M", quant="f32", threads=8)  # quant: "f32" 或 "q8_0"
+print(m.config())
+print(m.generate("The capital of France is", max_new_tokens=8)["text"])
+```
+
+### 4. 真实模型服务报告
+SmolLM2-135M，8 个服务线程，`--kv-blocks 512`，epoll，本机回环，使用 `inferctl bench -stream` 流式压测，每个请求生成 32 个 token，每格 10 秒，3 轮，每个测试格使用全新服务进程。`inferctl` 每次调用都从 bodies 文件第一行重新开始，复用服务进程会让重复 prompt 变成完整前缀缓存命中，因此每格重启服务。所有请求体互不相同。"unique" prompt 为 64-92 token，相邻 prompt 最多共享 5 个开头 token。"shared_prefix" prompt 为 73-77 token，共享 59 token 的前缀。表中数值为 3 轮的中位数。原始 JSON：`bench/results/phase9/`。脚本：`scripts/phase9_serving_bench.sh`。
+
+| Quant | Prompts | c | Reqs (3 rounds) | Errors | Output tok/s | TTFT P50 ms | TTFT P95 ms | TTFT P99 ms | TPOT P50 ms | TPOT P95 ms | TPOT P99 ms | RSS after load MiB | RSS after bench MiB |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| f32 | unique | 1 | 50 | 0 | 51.2 | 66.0 | 83.4 | 83.4 | 17.82 | 20.38 | 20.38 | 996.7 | 998.9 |
+| f32 | unique | 4 | 116 | 0 | 128.0 | 133.7 | 258.5 | 272.8 | 24.69 | 27.69 | 28.94 | 996.7 | 999.1 |
+| f32 | unique | 8 | 160 | 0 | 179.2 | 314.1 | 562.2 | 611.3 | 35.38 | 45.16 | 46.15 | 996.7 | 999.1 |
+| f32 | shared_prefix | 1 | 49 | 0 | 54.4 | 39.5 | 68.6 | 68.6 | 18.15 | 20.33 | 20.33 | 996.7 | 998.9 |
+| f32 | shared_prefix | 4 | 128 | 0 | 140.8 | 94.2 | 176.0 | 204.2 | 25.14 | 29.71 | 30.43 | 996.7 | 998.9 |
+| f32 | shared_prefix | 8 | 176 | 0 | 179.2 | 184.4 | 333.1 | 366.0 | 34.98 | 39.97 | 40.53 | 996.7 | 998.9 |
+| q8_0 | unique | 1 | 73 | 0 | 80.0 | 72.9 | 84.3 | 95.2 | 10.33 | 12.00 | 12.09 | 633.0 | 638.4 |
+| q8_0 | unique | 4 | 148 | 0 | 153.6 | 171.6 | 327.0 | 342.1 | 19.46 | 23.46 | 24.18 | 633.0 | 638.4 |
+| q8_0 | unique | 8 | 184 | 0 | 204.8 | 349.0 | 654.7 | 692.1 | 27.92 | 39.14 | 41.54 | 633.0 | 638.4 |
+| q8_0 | shared_prefix | 1 | 81 | 0 | 86.4 | 34.9 | 43.0 | 72.1 | 10.65 | 11.72 | 12.44 | 633.0 | 636.5 |
+| q8_0 | shared_prefix | 4 | 192 | 0 | 217.6 | 89.7 | 163.5 | 193.8 | 15.50 | 20.33 | 22.69 | 633.0 | 636.5 |
+| q8_0 | shared_prefix | 8 | 256 | 0 | 281.6 | 161.0 | 298.5 | 334.3 | 23.23 | 27.70 | 29.62 | 633.0 | 636.5 |
+
+- 前缀复用降低 TTFT P50：F32 unique -> shared 为 66.0 -> 39.5 ms（c=1）、133.7 -> 94.2 ms（c=4）、314.1 -> 184.4 ms（c=8）；Q8_0 为 72.9 -> 34.9 ms（c=1）、171.6 -> 89.7 ms（c=4）、349.0 -> 161.0 ms（c=8）。
+- Q8_0 相对 F32 的输出吞吐：unique 在 c=1/4/8 为 1.56x / 1.20x / 1.14x；shared prefix 为 1.59x / 1.55x / 1.57x。
+- 加载模型后的 RSS：F32 约 996.7 MiB，Q8_0 约 633.0 MiB；压测后约 999 MiB 与 636-638 MiB。
+- 本次 c=1 unique 的 Q8_0 TTFT P50（72.9 ms）高于 F32（66.0 ms）；这里 Q8_0 对 decode（TPOT）的帮助大于 prefill。
+
+### 5. 验证与局限
+- 全新 Release 构建（`-Wall -Wextra -Wpedantic`）0 警告。Release、ASan+UBSan、TSan 下 39/39 项 C++ 测试通过，包括新增的 Phase 9 测试。pybind11 `RealModel` 可加载 F32 与 Q8_0 并在 python3 中生成。`tools/inferctl` 的 `go vet ./...` 与 `go test -race ./...` 通过。
+- 修复后的模糊测试：tokenizer 用例 61 秒 1297 次，config/加载器用例 93 秒 512 次，无崩溃。
+- 局限：c=1 每轮只有约 15-27 个请求，P99 较粗。单台共享 8 vCPU 虚拟机，仅回环。io_uring 现在也会取消半关闭的客户端，与 epoll 一致。会超出上下文或 KV 池的生成长度会被截短而不是拒绝。

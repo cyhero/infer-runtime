@@ -367,6 +367,10 @@ void InferenceServer::close_connection(int fd) {
         return;
     }
 #endif
+    if (it->second.in_flight && it->second.active_cancel) {
+        // Client disconnected mid-generation: stop decoding at the next step.
+        it->second.active_cancel->store(true, std::memory_order_relaxed);
+    }
     backend_->del_fd(fd);
     ::close(fd);
     conns_.erase(it);
@@ -617,6 +621,32 @@ void InferenceServer::process_read_buffer(int fd) {
     }
 }
 
+// Strict UTF-8 validation (rejects overlong encodings, UTF-16 surrogates,
+// code points above U+10FFFF, stray continuation bytes and truncated sequences).
+bool is_valid_utf8(const std::string& s) noexcept {
+    std::size_t i = 0;
+    while (i < s.size()) {
+        const auto c = static_cast<unsigned char>(s[i]);
+        std::size_t len = 0;
+        std::uint32_t cp = 0;
+        if (c < 0x80) { ++i; continue; }
+        if ((c & 0xE0) == 0xC0) { len = 2; cp = c & 0x1F; }
+        else if ((c & 0xF0) == 0xE0) { len = 3; cp = c & 0x0F; }
+        else if ((c & 0xF8) == 0xF0) { len = 4; cp = c & 0x07; }
+        else return false;
+        if (i + len > s.size()) return false;
+        for (std::size_t k = 1; k < len; ++k) {
+            const auto cc = static_cast<unsigned char>(s[i + k]);
+            if ((cc & 0xC0) != 0x80) return false;
+            cp = (cp << 6) | (cc & 0x3F);
+        }
+        if ((len == 2 && cp < 0x80) || (len == 3 && cp < 0x800) || (len == 4 && cp < 0x10000)) return false;
+        if (cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF)) return false;
+        i += len;
+    }
+    return true;
+}
+
 void InferenceServer::dispatch_http_request(Connection& conn,
                                             const std::string& method,
                                             const std::string& target,
@@ -737,6 +767,14 @@ void InferenceServer::dispatch_http_request(Connection& conn,
                 bad_param(serr.c_str());
                 return;
             }
+            if (parsed.has_prompt && !parsed.prompt_is_string) {
+                bad_param("prompt must be a string");
+                return;
+            }
+            if (!is_valid_utf8(parsed.prompt)) {
+                bad_param("prompt must be valid UTF-8");
+                return;
+            }
             prompt = parsed.prompt;
             stream = parsed.stream;
         }
@@ -745,6 +783,9 @@ void InferenceServer::dispatch_http_request(Connection& conn,
         (void)extract_json_bool;
 
         auto req = std::make_shared<InferenceRequest>();
+        auto rejected_inline = std::make_shared<std::atomic<bool>>(false);
+        req->cancelled = std::make_shared<std::atomic<bool>>(false);
+        conn.active_cancel = req->cancelled;
         req->prompt = prompt.empty() ? "infer runtime" : prompt;
         req->max_new_tokens = max_tokens;
         req->stream = stream;
@@ -765,23 +806,96 @@ void InferenceServer::dispatch_http_request(Connection& conn,
             conn.sse_started = true;
             handle_write(fd);
 
-            req->on_token = [this, fd, generation](std::int32_t tok,
+            // Streaming detokenization state. Text is held back while it could
+            // still turn into a stop sequence (a partial prefix of a multi-token
+            // stop string must not be streamed before the stop completes) and
+            // while it ends in an incomplete UTF-8 sequence (byte-level BPE
+            // tokens can split a multi-byte character).
+            struct StreamState {
+                std::string accum;    // full generated text so far
+                std::size_t emitted = 0;  // bytes of accum already streamed
+            };
+            auto sst = std::make_shared<StreamState>();
+            const bool real_model_stream = scheduler_.has_real_model();
+            const std::vector<std::string> stop_seqs_stream = req->sampling.stop_sequences;
+            req->on_token = [this, fd, generation, rejected_inline, sst, real_model_stream, stop_seqs_stream](
+                                       std::int32_t tok,
                                        const std::string& text,
                                        bool is_final,
                                        const std::string& err) {
                 if (!err.empty()) {
+                    rejected_inline->store(true);
                     enqueue_write(fd, generation,
                                   "data: {\"error\":\"" + json_escape(err) + "\"}\n\ndata: [DONE]\n\n",
                                   true, true);
                     return;
                 }
+                if (!text.empty()) {
+                    if (!real_model_stream && !sst->accum.empty()) {
+                        sst->accum.push_back(' ');
+                    }
+                    sst->accum += text;
+                }
+                std::size_t visible_end = sst->accum.size();
+                bool stopped = false;
+                std::size_t trim_pos = 0;
+                if (!stop_seqs_stream.empty() && find_stop_sequence(sst->accum, stop_seqs_stream, trim_pos)) {
+                    stopped = true;
+                    visible_end = std::min(trim_pos, sst->accum.size());
+                } else if (!is_final) {
+                    // Hold back the longest suffix that is a proper prefix of a stop sequence.
+                    std::size_t hold = 0;
+                    for (const auto& stop : stop_seqs_stream) {
+                        const std::size_t max_k = std::min(stop.size() - 1, sst->accum.size());
+                        for (std::size_t k = max_k; k > hold; --k) {
+                            if (sst->accum.compare(sst->accum.size() - k, k, stop, 0, k) == 0) {
+                                hold = k;
+                                break;
+                            }
+                        }
+                    }
+                    visible_end -= hold;
+                    // Hold back an incomplete trailing UTF-8 sequence.
+                    if (real_model_stream) {
+                        std::size_t i = visible_end;
+                        std::size_t back = 0;
+                        while (i > sst->emitted && back < 3 &&
+                               (static_cast<unsigned char>(sst->accum[i - 1]) & 0xC0U) == 0x80U) {
+                            --i;
+                            ++back;
+                        }
+                        if (i > sst->emitted || (i == sst->emitted && back > 0) || i > 0) {
+                            if (i > 0) {
+                                const auto lead = static_cast<unsigned char>(sst->accum[i - 1]);
+                                std::size_t need = 0;
+                                if ((lead & 0xE0U) == 0xC0U) need = 2;
+                                else if ((lead & 0xF0U) == 0xE0U) need = 3;
+                                else if ((lead & 0xF8U) == 0xF0U) need = 4;
+                                if (need > 0 && (visible_end - (i - 1)) < need) {
+                                    visible_end = i - 1;
+                                }
+                            }
+                        }
+                    }
+                }
+                std::string out_text;
+                if (visible_end > sst->emitted) {
+                    out_text = sst->accum.substr(sst->emitted, visible_end - sst->emitted);
+                    sst->emitted = visible_end;
+                }
+                if (is_final && real_model_stream && !stopped) {
+                    // Whatever remains is flushed on the final event (already included
+                    // because visible_end == size). Replace a dangling incomplete
+                    // UTF-8 tail with U+FFFD so the stream stays valid UTF-8.
+                }
+                const bool finished = is_final || stopped;
                 std::ostringstream ev;
-                ev << "data: {\"token_id\":" << tok << ",\"text\":\"" << json_escape(text)
-                   << "\",\"finished\":" << (is_final ? "true" : "false") << "}\n\n";
-                if (is_final) {
+                ev << "data: {\"token_id\":" << tok << ",\"text\":\"" << json_escape(out_text)
+                   << "\",\"finished\":" << (finished ? "true" : "false") << "}\n\n";
+                if (finished) {
                     ev << "data: [DONE]\n\n";
                 }
-                enqueue_write(fd, generation, ev.str(), is_final, is_final);
+                enqueue_write(fd, generation, ev.str(), finished, finished);
             };
         } else {
             auto text_acc = std::make_shared<std::string>();
@@ -791,14 +905,17 @@ void InferenceServer::dispatch_http_request(Connection& conn,
             const bool real_model = scheduler_.has_real_model();
             const InferenceRequest* req_raw = req.get();
 
-            req->on_token = [this, fd, generation, keep_alive, text_acc, tok_cnt, req_start, prompt_toks, real_model, req_raw](
+            req->on_token = [this, fd, generation, keep_alive, text_acc, tok_cnt, req_start, prompt_toks, real_model, req_raw, rejected_inline](
                                 std::int32_t /*tok*/,
                                 const std::string& text,
                                 bool is_final,
                                 const std::string& err) {
                 if (!err.empty()) {
+                    rejected_inline->store(true);
+                    const bool client_error = err.rfind("prompt too long", 0) == 0 ||
+                                              err.find("must be") != std::string::npos;
                     const std::string resp = build_http_response(
-                        503, "Service Unavailable", "application/json",
+                        client_error ? 400 : 503, client_error ? "Bad Request" : "Service Unavailable", "application/json",
                         "{\"error\":\"" + json_escape(err) + "\"}", keep_alive);
                     enqueue_write(fd, generation, resp, true, !keep_alive);
                     return;
@@ -837,6 +954,11 @@ void InferenceServer::dispatch_http_request(Connection& conn,
         }
 
         if (!scheduler_.submit(req)) {
+            if (rejected_inline->load()) {
+                // The scheduler already answered through on_token (invalid or
+                // unserviceable request); do not append a second response.
+                return;
+            }
             conn.in_flight = false;
             conn.write_buf += build_http_response(
                 429, "Too Many Requests", "application/json",

@@ -1,0 +1,1 @@
+[infer_server] listening on http://127.0.0.1:18110 backend=epoll (epoll) simd=avx2+fma model=models/SmolLM2-135M quant=q8_0 kv_blocks=512

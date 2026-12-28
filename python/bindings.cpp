@@ -1,14 +1,132 @@
+
 #include "infer/kv_cache.hpp"
 #include "infer/quant_kernels.hpp"
 #include "infer/scheduler.hpp"
+#include "infer/sampling.hpp"
+#include "infer/tokenizer.hpp"
 
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
 
+#include <limits>
+#include <memory>
 #include <stdexcept>
 #include <vector>
 
 namespace py = pybind11;
+
+namespace {
+
+// In-process handle to a real (SmolLM2 / Llama-architecture) model served by the
+// continuous-batching scheduler: load, tokenize/decode, and generate with
+// sampling parameters.
+class PyRealModel {
+public:
+    PyRealModel(const std::string& model_dir, const std::string& quant, std::size_t threads,
+                std::size_t kv_blocks) {
+        if (model_dir.empty()) {
+            throw std::invalid_argument("model_dir must be a non-empty path");
+        }
+        infer::SchedulerConfig cfg;
+        cfg.model_dir = model_dir;
+        if (quant == "f32") {
+            cfg.quant_mode = infer::ModelQuantMode::F32;
+        } else if (quant == "q8_0") {
+            cfg.quant_mode = infer::ModelQuantMode::Q8_0;
+        } else {
+            throw std::invalid_argument("quant must be 'f32' or 'q8_0'");
+        }
+        cfg.model_threads = std::max<std::size_t>(1, threads);
+        if (kv_blocks == 0) {
+            throw std::invalid_argument("kv_blocks must be > 0");
+        }
+        cfg.kv_config.num_blocks = kv_blocks;
+        sched_ = std::make_unique<infer::ContinuousScheduler>(cfg);
+        if (!sched_->has_real_model()) {
+            const std::string err = sched_->model_load_error();
+            throw std::runtime_error(err.empty() ? "failed to load model" : err);
+        }
+        sched_->start();
+    }
+
+    ~PyRealModel() {
+        if (sched_) sched_->stop();
+    }
+
+    PyRealModel(const PyRealModel&) = delete;
+    PyRealModel& operator=(const PyRealModel&) = delete;
+
+    std::vector<std::int32_t> tokenize(const std::string& text) const {
+        return sched_->tokenizer()->encode(text);
+    }
+
+    std::string decode(const std::vector<std::int32_t>& ids) const {
+        return sched_->tokenizer()->decode(ids);
+    }
+
+    py::dict generate(const std::string& prompt, std::size_t max_new_tokens, double temperature,
+                      std::int64_t top_k, double top_p, double repetition_penalty,
+                      py::object seed, std::vector<std::string> stop) {
+        infer::SamplingParams sp;
+        sp.temperature = static_cast<float>(temperature);
+        if (top_k < std::numeric_limits<std::int32_t>::min() || top_k > std::numeric_limits<std::int32_t>::max()) {
+            throw std::invalid_argument("top_k out of range");
+        }
+        sp.top_k = static_cast<std::int32_t>(top_k);
+        sp.top_p = static_cast<float>(top_p);
+        sp.repetition_penalty = static_cast<float>(repetition_penalty);
+        if (!seed.is_none()) {
+            const auto v = seed.cast<std::int64_t>();
+            if (v < 0) throw std::invalid_argument("seed must be a non-negative integer");
+            sp.has_seed = true;
+            sp.seed = static_cast<std::uint64_t>(v);
+        }
+        sp.stop_sequences = std::move(stop);
+        std::string err;
+        if (!infer::validate_sampling_params(sp, err)) {
+            throw std::invalid_argument(err);
+        }
+        if (max_new_tokens == 0) {
+            throw std::invalid_argument("max_new_tokens must be > 0");
+        }
+        infer::InferenceResult res;
+        {
+            py::gil_scoped_release release;
+            res = sched_->infer_sync(prompt, max_new_tokens, sp);
+        }
+        if (!res.ok) {
+            throw std::runtime_error(res.error);
+        }
+        py::dict d;
+        d["text"] = res.text;
+        d["output_tokens"] = res.output_tokens;
+        d["prompt_tokens"] = res.prompt_tokens;
+        d["cached_prompt_tokens"] = res.cached_prompt_tokens;
+        d["ttft_us"] = res.ttft_us;
+        d["total_latency_us"] = res.total_latency_us;
+        return d;
+    }
+
+    py::dict config() const {
+        const auto& c = sched_->model()->config();
+        py::dict d;
+        d["vocab_size"] = c.vocab_size;
+        d["hidden_size"] = c.hidden_size;
+        d["num_hidden_layers"] = c.num_hidden_layers;
+        d["num_attention_heads"] = c.num_attention_heads;
+        d["num_key_value_heads"] = c.num_key_value_heads;
+        d["head_dim"] = c.head_dim;
+        d["max_position_embeddings"] = c.max_position_embeddings;
+        d["context_limit"] = sched_->model()->context_limit();
+        d["quant"] = sched_->model()->quant_mode_name();
+        return d;
+    }
+
+private:
+    std::unique_ptr<infer::ContinuousScheduler> sched_;
+};
+
+}  // namespace
 
 PYBIND11_MODULE(infer_runtime, m) {
     m.doc() = "infer-runtime: C++20 AI Inference Engine (Paged KV-Cache, Continuous Batching, Q8_0 AVX2 Kernels)";
@@ -121,4 +239,18 @@ PYBIND11_MODULE(infer_runtime, m) {
         infer::gemm_f32(A.data(), B.data(), C.data(), M, N, K);
         return C;
     }, "Tiled FP32 GEMM: C[M,N] = A[M,K] @ B[N,K]^T");
+
+    py::class_<PyRealModel>(m, "RealModel")
+        .def(py::init<const std::string&, const std::string&, std::size_t, std::size_t>(),
+             py::arg("model_dir"), py::arg("quant") = "f32", py::arg("threads") = 4,
+             py::arg("kv_blocks") = 256,
+             "Load a real Hugging Face model directory (config.json, tokenizer.json, model.safetensors).")
+        .def("tokenize", &PyRealModel::tokenize, py::arg("text"), "Encode text to token ids (no BOS added).")
+        .def("decode", &PyRealModel::decode, py::arg("ids"), "Decode token ids to text.")
+        .def("config", &PyRealModel::config, "Return model configuration as a dict.")
+        .def("generate", &PyRealModel::generate, py::arg("prompt"), py::arg("max_new_tokens") = 16,
+             py::arg("temperature") = 0.0, py::arg("top_k") = 0, py::arg("top_p") = 1.0,
+             py::arg("repetition_penalty") = 1.0, py::arg("seed") = py::none(),
+             py::arg("stop") = std::vector<std::string>{},
+             "Generate a completion. Returns dict with text, output_tokens, prompt_tokens, cached_prompt_tokens, ttft_us, total_latency_us.");
 }

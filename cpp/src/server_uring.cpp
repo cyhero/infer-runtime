@@ -201,6 +201,10 @@ void InferenceServer::uring_close_connection(int fd) {
         return;
     }
     conn.closing = true;
+    if (conn.in_flight && conn.active_cancel) {
+        // Client disconnected mid-generation: stop decoding at the next step.
+        conn.active_cancel->store(true, std::memory_order_relaxed);
+    }
     // shutdown() makes outstanding recv/send complete promptly; the fd itself is
     // closed only after all outstanding CQEs for it have been reaped so the fd
     // number cannot be reused while the kernel still holds operations on it.
@@ -470,8 +474,14 @@ void InferenceServer::serve_uring() {
                     release_buf(idx);
                     conn.recv_buf_idx = -1;
                     const bool pending_out = conn.write_offset < conn.write_buf.size() || conn.send_armed;
-                    if (res == 0 && (conn.in_flight || pending_out)) {
-                        // Half-close: let in-flight generation finish writing.
+                    if (res == 0 && conn.in_flight) {
+                        // Peer closed (or half-closed) while generation is in flight.
+                        // The epoll backend closes the connection on recv()==0, which
+                        // cancels the request; do the same here so a non-streaming
+                        // request whose client disconnected does not keep decoding.
+                        close_connection(fd);
+                    } else if (res == 0 && pending_out) {
+                        // Half-close with a finished response still draining.
                         conn.peer_closed = true;
                         if (!conn.in_flight && !pending_out) {
                             close_connection(fd);

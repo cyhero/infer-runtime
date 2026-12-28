@@ -88,6 +88,8 @@ public:
     [[nodiscard]] ModelQuantMode quant_mode() const noexcept { return quant_mode_; }
     [[nodiscard]] std::size_t num_threads() const noexcept { return num_threads_; }
     [[nodiscard]] bool loaded() const noexcept { return loaded_; }
+    // Maximum sequence length (prompt + generated tokens) supported by the RoPE table.
+    [[nodiscard]] std::size_t context_limit() const noexcept { return rope_max_pos_; }
     [[nodiscard]] std::string quant_mode_name() const noexcept {
         return quant_mode_ == ModelQuantMode::Q8_0 ? "q8_0" : "f32";
     }

@@ -645,6 +645,8 @@ int main() {
     g_failures += run_phase6_tests();
     extern int run_phase7_tests();
     g_failures += run_phase7_tests();
+    extern int run_phase9_tests();
+    g_failures += run_phase9_tests();
 
     if (g_failures > 0) {
         std::cerr << "FAILED with " << g_failures << " assertion failure(s).\n";

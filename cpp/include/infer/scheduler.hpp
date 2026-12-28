@@ -59,6 +59,13 @@ struct InferenceRequest {
     std::size_t cached_prompt_tokens = 0;  // Populated by scheduler when prefix cache skips prefill
     // Called per generated token (token_id, token_text, is_final, error_msg).
     std::function<void(std::int32_t, const std::string&, bool, const std::string&)> on_token;
+    // Set by the server when the client disconnects mid-generation. The scheduler
+    // drops the request (freeing its KV blocks) at the next step boundary without
+    // invoking on_token again.
+    std::shared_ptr<std::atomic<bool>> cancelled;
+    [[nodiscard]] bool is_cancelled() const noexcept {
+        return cancelled && cancelled->load(std::memory_order_relaxed);
+    }
 };
 
 struct InferenceResult {
@@ -139,6 +146,9 @@ private:
     };
 
     void run_loop();
+    // Returns false (and sets err) if the request's prompt/generation length can
+    // never fit the model context or the KV block pool.
+    bool check_request_bounds(InferenceRequest& req, std::string& err) const;
     void execute_step(std::vector<ActiveSeq>& running,
                       std::deque<ActiveSeq>& waiting,
                       std::size_t& swapped_blocks_used);

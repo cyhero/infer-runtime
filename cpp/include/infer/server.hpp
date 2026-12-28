@@ -113,6 +113,8 @@ private:
         std::chrono::steady_clock::time_point last_activity{};
         std::chrono::steady_clock::time_point request_start{};
         bool request_pending = false;  // bytes of an unfinished request are buffered
+        // In-flight generation for this connection; cancelled when the client disconnects.
+        std::shared_ptr<std::atomic<bool>> active_cancel;
     };
 
     struct PendingWrite {

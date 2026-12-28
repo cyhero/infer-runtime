@@ -607,3 +607,61 @@ Single-sequence decode (`M == 1`, memory-bandwidth-bound GEMV, and for the unbat
 - **Verification**: clean Release build with `-Wall -Wextra -Wpedantic` (0 warnings); all 35 C++ tests pass in Release, ASan+UBSan and TSan; `pybind11` import, `go vet` and `go test -race ./...` in `tools/inferctl` pass.
 - **TSan runtime**: the full TSan suite takes about 450 s wall time both for v0.7.0 (453 s) and for this version (450-451 s), because sanitizer builds disable `-march=native` (scalar kernels) and TSan instruments the real-model tests. It completes and passes; when stdout is redirected to a file it is block-buffered, so a running suite can look stalled until it exits. No deadlock or race was found, and no workload was reduced.
 - **Limitations**: CPU-only; single-sequence decode is not meaningfully faster; weight packing / VNNI-style layouts and thread-pool wake-up overhead were not changed; per-call scratch allocations remain (measured <= 0.5% of forward time); Q4_0 / mixed precision for the real model was not added in this release; the known SSE partial stop-sequence leak remains (planned for Phase 9).
+
+
+## Phase 9: Real-Model Robustness and Serving Report (v0.9.0)
+
+Phase 9 hardens the SmolLM2 real-model path against malformed inputs, fixes a scheduler busy loop and a disconnect leak, stops partial stop sequences from leaking into SSE streams, exposes the real model through pybind11, and reports measured serving latency.
+
+### 1. Hardening
+- **Malformed `tokenizer.json`**: token ids are parsed with overflow-checked unsigned accumulation (previously signed overflow, undefined behaviour, on huge digit strings) and ids above 2^21 are rejected before they can force a huge `id_to_token_` resize.
+- **Malformed `config.json`**: the document must be a JSON object and pass a strict RFC 8259 syntax check (trailing garbage, `NaN`, truncation rejected). Integer fields must be integral and within bounds (vocab <= 4M, hidden <= 65536, layers <= 1024, positions <= 2^20); `bos_token_id`/`eos_token_id` must be in `[0, vocab_size)`; `head_dim` must be even.
+- **Tensor shapes**: every weight is checked against its exact expected shape, so a transposed tensor with the same element count is rejected.
+- **RoPE context**: the RoPE table previously stopped at 4096 positions and clamped later positions; it now covers the configured `max_position_embeddings` (8192 for SmolLM2).
+- **Requests**: non-string prompts and invalid UTF-8 (overlong encodings, surrogates, truncated sequences) get HTTP 400. Invalid sampling parameters were already rejected and are covered by regression tests.
+- **Oversized prompts**: a prompt that needs more KV blocks than the pool has (or exceeds the model context) is rejected with HTTP 400 `prompt too long` instead of being retried forever.
+- **Disconnects**: when a client disconnects mid-generation the request is cancelled at the next scheduler step and its KV blocks are freed (epoll and io_uring).
+- **Fuzzers**: `cpp/fuzz/fuzz_tokenizer.cpp` and `cpp/fuzz/fuzz_model_config.cpp` (libFuzzer + ASan + UBSan).
+
+### 2. Bugs found and fixed
+- **Scheduler busy loop on an unservable prompt**: admission retried `allocate_sequence` for a prompt larger than the KV pool on every loop iteration. The scheduler thread spun at 100% of one core and every later request hung. Found in an orphaned server left by an earlier run (pid 896407, port 18090): 501 CPU ticks in 5 s, with the scheduler thread sampled inside `PagedKVCache::allocate_sequence` allocating and rolling back blocks; a later request on that server never got a response. Reproduced on a copy of that binary with a ~6000-token prompt: 501 ticks / 5 s and a following request timed out. After the fix the same prompt returns 400 in about 11 ms, the next request succeeds, and the idle server uses 6 CPU ticks per 10 s (about 0.6% of one core). A second guard fails a waiting request if allocation fails while nothing is running, so no blocks can be freed later.
+- **io_uring non-streaming disconnect**: io_uring treated a peer close during generation as a half-close and kept decoding. After a non-streaming client disconnected, the process used 594 CPU ticks over a 2 s window; streaming disconnects were already caught when a send failed. io_uring now closes and cancels like epoll. Side effect, matching epoll: a client that half-closes its write side while waiting for the response is treated as disconnected.
+- **SSE stop-sequence leak**: a partial prefix of a multi-token stop string could be streamed before the stop completed, and the scheduler cut the final token piece so the accumulated text lost the stop string. Streaming now holds back any suffix that is a proper prefix of a stop sequence (and incomplete trailing UTF-8) and flushes it only if the stop never completes or generation ends.
+
+### 3. Python
+```python
+import infer_runtime as ir
+m = ir.RealModel("models/SmolLM2-135M", quant="f32", threads=8)  # quant: "f32" or "q8_0"
+print(m.config())
+print(m.tokenize("The capital of France is"))
+print(m.generate("The capital of France is", max_new_tokens=8)["text"])
+print(m.generate("The capital of France is", max_new_tokens=12, stop=["country."])["text"])
+```
+
+### 4. Real-model serving report
+SmolLM2-135M, 8 server threads, `--kv-blocks 512`, epoll, loopback, streaming via `inferctl bench -stream`, 32 generated tokens per request, 10 s per cell, 3 rounds, fresh server for every cell. `inferctl` restarts the bodies file from the first line on every invocation, so a reused server would turn repeated prompts into full prefix-cache hits; the fresh server avoids that. Every request body is distinct. "unique" prompts are 64-92 tokens and share at most 5 leading tokens between consecutive prompts. "shared_prefix" prompts are 73-77 tokens and share a 59-token leading prefix (3 full 16-token blocks plus a partial block). Each table cell is the median of the 3 rounds' values. Raw JSON: `bench/results/phase9/`. Driver: `scripts/phase9_serving_bench.sh`.
+
+| Quant | Prompts | c | Reqs (3 rounds) | Errors | Output tok/s | TTFT P50 ms | TTFT P95 ms | TTFT P99 ms | TPOT P50 ms | TPOT P95 ms | TPOT P99 ms | RSS after load MiB | RSS after bench MiB |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| f32 | unique | 1 | 50 | 0 | 51.2 | 66.0 | 83.4 | 83.4 | 17.82 | 20.38 | 20.38 | 996.7 | 998.9 |
+| f32 | unique | 4 | 116 | 0 | 128.0 | 133.7 | 258.5 | 272.8 | 24.69 | 27.69 | 28.94 | 996.7 | 999.1 |
+| f32 | unique | 8 | 160 | 0 | 179.2 | 314.1 | 562.2 | 611.3 | 35.38 | 45.16 | 46.15 | 996.7 | 999.1 |
+| f32 | shared_prefix | 1 | 49 | 0 | 54.4 | 39.5 | 68.6 | 68.6 | 18.15 | 20.33 | 20.33 | 996.7 | 998.9 |
+| f32 | shared_prefix | 4 | 128 | 0 | 140.8 | 94.2 | 176.0 | 204.2 | 25.14 | 29.71 | 30.43 | 996.7 | 998.9 |
+| f32 | shared_prefix | 8 | 176 | 0 | 179.2 | 184.4 | 333.1 | 366.0 | 34.98 | 39.97 | 40.53 | 996.7 | 998.9 |
+| q8_0 | unique | 1 | 73 | 0 | 80.0 | 72.9 | 84.3 | 95.2 | 10.33 | 12.00 | 12.09 | 633.0 | 638.4 |
+| q8_0 | unique | 4 | 148 | 0 | 153.6 | 171.6 | 327.0 | 342.1 | 19.46 | 23.46 | 24.18 | 633.0 | 638.4 |
+| q8_0 | unique | 8 | 184 | 0 | 204.8 | 349.0 | 654.7 | 692.1 | 27.92 | 39.14 | 41.54 | 633.0 | 638.4 |
+| q8_0 | shared_prefix | 1 | 81 | 0 | 86.4 | 34.9 | 43.0 | 72.1 | 10.65 | 11.72 | 12.44 | 633.0 | 636.5 |
+| q8_0 | shared_prefix | 4 | 192 | 0 | 217.6 | 89.7 | 163.5 | 193.8 | 15.50 | 20.33 | 22.69 | 633.0 | 636.5 |
+| q8_0 | shared_prefix | 8 | 256 | 0 | 281.6 | 161.0 | 298.5 | 334.3 | 23.23 | 27.70 | 29.62 | 633.0 | 636.5 |
+
+- Prefix reuse lowers TTFT P50: F32 unique -> shared 66.0 -> 39.5 ms (c=1), 133.7 -> 94.2 ms (c=4), 314.1 -> 184.4 ms (c=8); Q8_0 72.9 -> 34.9 ms (c=1), 171.6 -> 89.7 ms (c=4), 349.0 -> 161.0 ms (c=8).
+- Q8_0 output throughput over F32: unique 1.56x / 1.20x / 1.14x at c=1/4/8; shared prefix 1.59x / 1.55x / 1.57x.
+- RSS after model load: F32 about 996.7 MiB, Q8_0 about 633.0 MiB; after the benchmark about 999 MiB and 636-638 MiB.
+- Q8_0 TTFT P50 at c=1 with unique prompts (72.9 ms) is higher than F32 (66.0 ms) in this run; Q8_0 helps decode (TPOT) more than prefill here.
+
+### 5. Verification and limitations
+- Clean Release build (`-Wall -Wextra -Wpedantic`): 0 warnings. 39/39 C++ tests pass in Release, ASan+UBSan and TSan, including the new Phase 9 tests. pybind11 `RealModel` loads F32 and Q8_0 and generates from python3. `go vet ./...` and `go test -race ./...` pass in `tools/inferctl`.
+- Fuzzing after the fixes: tokenizer harness 1297 runs in 61 s, config/loader harness 512 runs in 93 s, no crashes.
+- Limitations: c=1 cells have only about 15-27 requests per round, so their P99 is coarse. Single shared 8-vCPU VM, loopback only. The io_uring disconnect handling now also cancels a half-closed client, same as epoll. Generation that would pass the context or the KV pool is trimmed rather than rejected.

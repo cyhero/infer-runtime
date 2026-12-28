@@ -42,6 +42,7 @@ struct CompletionRequestJson {
     bool too_deep = false;       // nesting exceeded max_depth
     std::string error;
     bool has_prompt = false;
+    bool prompt_is_string = false;  // false when "prompt" is present but not a JSON string
     std::string prompt;
     bool has_max_tokens = false;
     bool max_tokens_valid = false;  // non-negative integer literal

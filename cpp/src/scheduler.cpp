@@ -142,6 +142,41 @@ std::string ContinuousScheduler::detokenize_token(std::int32_t token_id) const {
     return std::string(kVocabWords[idx % kVocabWords.size()]);
 }
 
+bool ContinuousScheduler::check_request_bounds(InferenceRequest& req, std::string& err) const {
+    const std::size_t n = req.prompt_tokens.size();
+    const std::size_t bs = std::max<std::size_t>(1, kv_->config().block_size_tokens);
+    const std::size_t total_blocks = kv_->config().num_blocks;
+    if (has_real_model()) {
+        const std::size_t ctx = model_->context_limit();
+        if (n > ctx) {
+            err = "prompt too long: " + std::to_string(n) + " tokens exceeds model context limit " +
+                  std::to_string(ctx);
+            return false;
+        }
+        // Keep prompt + generated tokens within the context window.
+        if (n + req.max_new_tokens > ctx) {
+            req.max_new_tokens = (ctx > n) ? (ctx - n) : 1;
+        }
+    }
+    const std::size_t blocks_needed = (n + req.max_new_tokens + bs - 1) / bs;
+    const std::size_t prompt_blocks = (n + bs - 1) / bs;
+    if (prompt_blocks > total_blocks) {
+        err = "prompt too long: requires " + std::to_string(prompt_blocks) + " KV blocks but only " +
+              std::to_string(total_blocks) + " exist";
+        return false;
+    }
+    if (blocks_needed > total_blocks) {
+        // Trim generation so the sequence fits the pool rather than failing.
+        const std::size_t max_tokens_fit = total_blocks * bs;
+        if (max_tokens_fit > n) {
+            req.max_new_tokens = std::min(req.max_new_tokens, max_tokens_fit - n);
+        } else {
+            req.max_new_tokens = 1;
+        }
+    }
+    return true;
+}
+
 bool ContinuousScheduler::submit(std::shared_ptr<InferenceRequest> req) {
     if (!req) {
         return false;
@@ -163,6 +198,18 @@ bool ContinuousScheduler::submit(std::shared_ptr<InferenceRequest> req) {
     }
     if (req->max_new_tokens == 0) {
         req->max_new_tokens = 1;
+    }
+    // Reject requests that can never be served instead of letting the admission
+    // loop retry an impossible KV allocation forever (which previously spun the
+    // scheduler thread at 100% CPU and blocked every later request).
+    std::string rerr;
+    if (!check_request_bounds(*req, rerr)) {
+        metrics_.requests_total.add(1);
+        metrics_.requests_failed.add(1);
+        if (req->on_token) {
+            req->on_token(-1, "", true, rerr);
+        }
+        return false;
     }
     metrics_.requests_total.add(1);
     if (!ingress_.try_push(std::move(req))) {
@@ -249,6 +296,9 @@ InferenceResult ContinuousScheduler::infer_sync(const std::string& prompt,
     };
 
     if (!submit(req)) {
+        if (fut.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
+            return fut.get();  // rejected with a specific error via on_token
+        }
         InferenceResult res;
         res.ok = false;
         res.error = "ingress queue full";
@@ -323,6 +373,42 @@ void ContinuousScheduler::execute_step(std::vector<ActiveSeq>& running,
         waiting.push_back(std::move(seq));
     }
 
+    // Drop running requests whose clients disconnected, releasing their KV blocks.
+    {
+        std::vector<ActiveSeq> kept;
+        kept.reserve(running.size());
+        for (auto& seq : running) {
+            if (seq.req->is_cancelled()) {
+                if (seq.kv_allocated) {
+                    kv_->free_sequence(seq.req->request_id);
+                }
+                metrics_.requests_failed.add(1);
+            } else {
+                kept.push_back(std::move(seq));
+            }
+        }
+        running = std::move(kept);
+    }
+
+    // Drop queued requests whose clients disconnected.
+    for (auto it = waiting.begin(); it != waiting.end();) {
+        if (it->req->is_cancelled()) {
+            if (it->kv_allocated) {
+                kv_->free_sequence(it->req->request_id);
+            }
+            if (it->swapped_out) {
+                swapped_blocks_used = (swapped_blocks_used >= it->swapped_kv.num_blocks)
+                                          ? swapped_blocks_used - it->swapped_kv.num_blocks
+                                          : 0;
+                it->swapped_kv = {};
+            }
+            metrics_.requests_failed.add(1);
+            it = waiting.erase(it);
+        } else {
+            ++it;
+        }
+    }
+
     while (!waiting.empty() && running.size() < cfg_.max_batch_size) {
         auto& next = waiting.front();
         if (next.swapped_out) {
@@ -343,10 +429,9 @@ void ContinuousScheduler::execute_step(std::vector<ActiveSeq>& running,
             continue;
         }
 
+        bool admitted = false;
         if (next.generated_tokens.empty()) {
-            if (!kv_->allocate_sequence(next.req->request_id, next.req->prompt_tokens)) {
-                break;
-            }
+            admitted = kv_->allocate_sequence(next.req->request_id, next.req->prompt_tokens);
         } else {
             std::vector<std::int32_t> replay = next.req->prompt_tokens;
             if (next.generated_tokens.size() > 1) {
@@ -354,9 +439,21 @@ void ContinuousScheduler::execute_step(std::vector<ActiveSeq>& running,
                               next.generated_tokens.begin(),
                               next.generated_tokens.end() - 1);
             }
-            if (!kv_->allocate_sequence(next.req->request_id, replay)) {
-                break;
+            admitted = kv_->allocate_sequence(next.req->request_id, replay);
+        }
+        if (!admitted) {
+            // Nothing is running, so no blocks can be freed by later steps: the
+            // allocation can never succeed. Fail the request instead of retrying
+            // it on every loop iteration (which spun the scheduler at 100% CPU).
+            if (running.empty()) {
+                if (next.req->on_token) {
+                    next.req->on_token(-1, "", true, "prompt too long: KV cache cannot hold the request");
+                }
+                metrics_.requests_failed.add(1);
+                waiting.pop_front();
+                continue;
             }
+            break;
         }
         next.kv_allocated = true;
         running.push_back(std::move(next));
@@ -427,7 +524,6 @@ void ContinuousScheduler::execute_step(std::vector<ActiveSeq>& running,
         std::string tok_text = detokenize_token(next_tok);
         bool hit_stop = false;
         if (!seq.req->sampling.stop_sequences.empty()) {
-            const std::size_t prev_len = seq.generated_text.size();
             if (!real_model && !seq.generated_text.empty()) {
                 seq.generated_text.push_back(' ');
             }
@@ -435,17 +531,12 @@ void ContinuousScheduler::execute_step(std::vector<ActiveSeq>& running,
             std::size_t trim_pos = 0;
             if (find_stop_sequence(seq.generated_text, seq.req->sampling.stop_sequences, trim_pos)) {
                 hit_stop = true;
-                if (trim_pos <= prev_len) {
-                    tok_text.clear();
-                } else {
-                    const std::size_t prefix_start =
-                        (!real_model && prev_len > 0) ? (prev_len + 1) : prev_len;
-                    if (trim_pos > prefix_start) {
-                        tok_text = seq.generated_text.substr(prefix_start, trim_pos - prefix_start);
-                    } else {
-                        tok_text.clear();
-                    }
-                }
+                // Deliver the full token text. Consumers accumulate raw pieces and
+                // trim at the stop sequence themselves. Previously the piece was
+                // cut here, so when the stop string began in an earlier token the
+                // final piece was dropped and the accumulated text no longer
+                // contained the stop string; the earlier prefix of the stop
+                // string then leaked into non-streaming and streaming output.
             }
         }
 

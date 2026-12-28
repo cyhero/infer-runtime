@@ -15,3 +15,6 @@ __pycache__/
 build-fuzz/
 bench/results/prompts/
 models/
+
+# Local build directories
+build-*/

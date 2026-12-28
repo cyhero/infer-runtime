@@ -3,6 +3,8 @@
 #include "infer/model_loader.hpp"
 
 #include <algorithm>
+#include <cstdlib>
+#include <cctype>
 #include <cmath>
 #include <condition_variable>
 #include <cstring>
@@ -103,6 +105,161 @@ bool extract_json_str_field(const std::string& src, const std::string& key, std:
     if (end == std::string::npos) return false;
     out = src.substr(pos, end - pos);
     return true;
+}
+
+
+// Strict structural validation of a JSON document (RFC 8259 grammar), used to
+// reject malformed config.json files before field extraction. Bounds nesting.
+class JsonSyntaxChecker {
+public:
+    explicit JsonSyntaxChecker(const std::string& src) : s_(src) {}
+    bool check(std::string& err) {
+        skip_ws();
+        if (!value(err, 0)) return false;
+        skip_ws();
+        if (pos_ != s_.size()) { err = "trailing characters after JSON document"; return false; }
+        return true;
+    }
+private:
+    void skip_ws() {
+        while (pos_ < s_.size() && (s_[pos_] == ' ' || s_[pos_] == '\t' || s_[pos_] == '\n' || s_[pos_] == '\r')) ++pos_;
+    }
+    bool literal(const char* lit) {
+        const std::size_t n = std::strlen(lit);
+        if (s_.compare(pos_, n, lit) == 0) { pos_ += n; return true; }
+        return false;
+    }
+    bool string_(std::string& err) {
+        if (pos_ >= s_.size() || s_[pos_] != '"') { err = "expected JSON string"; return false; }
+        ++pos_;
+        while (pos_ < s_.size()) {
+            const auto c = static_cast<unsigned char>(s_[pos_++]);
+            if (c == '"') return true;
+            if (c < 0x20) { err = "unescaped control character in JSON string"; return false; }
+            if (c == '\\') {
+                if (pos_ >= s_.size()) break;
+                const char e = s_[pos_++];
+                if (e == 'u') {
+                    for (int k = 0; k < 4; ++k) {
+                        if (pos_ >= s_.size() || !std::isxdigit(static_cast<unsigned char>(s_[pos_]))) {
+                            err = "invalid \\u escape in JSON string";
+                            return false;
+                        }
+                        ++pos_;
+                    }
+                } else if (std::strchr("\"\\/bfnrt", e) == nullptr || e == '\0') {
+                    err = "invalid escape in JSON string";
+                    return false;
+                }
+            }
+        }
+        err = "unterminated JSON string";
+        return false;
+    }
+    bool number(std::string& err) {
+        const std::size_t start = pos_;
+        if (pos_ < s_.size() && s_[pos_] == '-') ++pos_;
+        if (pos_ >= s_.size() || !std::isdigit(static_cast<unsigned char>(s_[pos_]))) { err = "invalid JSON number"; return false; }
+        if (s_[pos_] == '0') {
+            ++pos_;
+        } else {
+            while (pos_ < s_.size() && std::isdigit(static_cast<unsigned char>(s_[pos_]))) ++pos_;
+        }
+        if (pos_ < s_.size() && s_[pos_] == '.') {
+            ++pos_;
+            if (pos_ >= s_.size() || !std::isdigit(static_cast<unsigned char>(s_[pos_]))) { err = "invalid JSON number"; return false; }
+            while (pos_ < s_.size() && std::isdigit(static_cast<unsigned char>(s_[pos_]))) ++pos_;
+        }
+        if (pos_ < s_.size() && (s_[pos_] == 'e' || s_[pos_] == 'E')) {
+            ++pos_;
+            if (pos_ < s_.size() && (s_[pos_] == '+' || s_[pos_] == '-')) ++pos_;
+            if (pos_ >= s_.size() || !std::isdigit(static_cast<unsigned char>(s_[pos_]))) { err = "invalid JSON number"; return false; }
+            while (pos_ < s_.size() && std::isdigit(static_cast<unsigned char>(s_[pos_]))) ++pos_;
+        }
+        (void)start;
+        return true;
+    }
+    bool value(std::string& err, int depth) {
+        if (depth > 128) { err = "JSON nesting too deep"; return false; }
+        skip_ws();
+        if (pos_ >= s_.size()) { err = "unexpected end of JSON"; return false; }
+        const char c = s_[pos_];
+        if (c == '{') {
+            ++pos_;
+            skip_ws();
+            if (pos_ < s_.size() && s_[pos_] == '}') { ++pos_; return true; }
+            while (true) {
+                skip_ws();
+                if (!string_(err)) return false;
+                skip_ws();
+                if (pos_ >= s_.size() || s_[pos_] != ':') { err = "expected ':' in JSON object"; return false; }
+                ++pos_;
+                if (!value(err, depth + 1)) return false;
+                skip_ws();
+                if (pos_ < s_.size() && s_[pos_] == ',') { ++pos_; continue; }
+                if (pos_ < s_.size() && s_[pos_] == '}') { ++pos_; return true; }
+                err = "expected ',' or '}' in JSON object";
+                return false;
+            }
+        }
+        if (c == '[') {
+            ++pos_;
+            skip_ws();
+            if (pos_ < s_.size() && s_[pos_] == ']') { ++pos_; return true; }
+            while (true) {
+                if (!value(err, depth + 1)) return false;
+                skip_ws();
+                if (pos_ < s_.size() && s_[pos_] == ',') { ++pos_; continue; }
+                if (pos_ < s_.size() && s_[pos_] == ']') { ++pos_; return true; }
+                err = "expected ',' or ']' in JSON array";
+                return false;
+            }
+        }
+        if (c == '"') return string_(err);
+        if (c == 't') { if (literal("true")) return true; err = "invalid JSON literal"; return false; }
+        if (c == 'f') { if (literal("false")) return true; err = "invalid JSON literal"; return false; }
+        if (c == 'n') { if (literal("null")) return true; err = "invalid JSON literal"; return false; }
+        if (c == '-' || std::isdigit(static_cast<unsigned char>(c))) return number(err);
+        err = "unexpected character in JSON";
+        return false;
+    }
+    const std::string& s_;
+    std::size_t pos_ = 0;
+};
+
+bool check_tensor_shape(const SafetensorsFile& sf,
+                        const std::string& name,
+                        const std::vector<std::uint64_t>& expected,
+                        std::string& err) {
+    const SafetensorsTensorInfo* info = sf.find_tensor(name);
+    if (!info) {
+        err = "missing tensor in safetensors: " + name;
+        return false;
+    }
+    if (info->shape != expected) {
+        auto fmt = [](const std::vector<std::uint64_t>& v) {
+            std::string o = "[";
+            for (std::size_t i = 0; i < v.size(); ++i) {
+                if (i) o += ", ";
+                o += std::to_string(v[i]);
+            }
+            return o + "]";
+        };
+        err = "tensor shape mismatch for " + name + ": got " + fmt(info->shape) + ", expected " + fmt(expected);
+        return false;
+    }
+    return true;
+}
+
+// Reads an integer config field. Returns 0 = absent, 1 = ok, -1 = present but invalid.
+int extract_config_int(const std::string& src, const std::string& key, double& out) {
+    if (!extract_json_number(src, key, out)) {
+        // Distinguish absent from present-but-non-numeric (e.g. string / null / true).
+        const std::string pat = "\"" + key + "\"";
+        return src.find(pat) == std::string::npos ? 0 : -1;
+    }
+    if (!std::isfinite(out) || out != std::floor(out)) return -1;
+    return 1;
 }
 
 bool load_tensor_f32(const SafetensorsFile& sf,
@@ -261,69 +418,99 @@ bool LlamaModel::load_from_dir(const std::string& model_dir,
     oss << ifs.rdbuf();
     const std::string cfg_json = oss.str();
 
+    {
+        std::string jerr;
+        JsonSyntaxChecker checker(cfg_json);
+        std::size_t first = cfg_json.find_first_not_of(" \t\r\n");
+        if (first == std::string::npos || cfg_json[first] != '{') {
+            err = "config.json root must be a JSON object";
+            return false;
+        }
+        if (!checker.check(jerr)) {
+            err = "config.json is not valid JSON: " + jerr;
+            return false;
+        }
+    }
+
     double dval = 0.0;
-    if (!extract_json_number(cfg_json, "vocab_size", dval) || dval <= 0) {
-        err = "config.json missing valid vocab_size";
-        return false;
-    }
-    cfg_.vocab_size = static_cast<std::size_t>(dval);
-
-    if (!extract_json_number(cfg_json, "hidden_size", dval) || dval <= 0) {
-        err = "config.json missing valid hidden_size";
-        return false;
-    }
-    cfg_.hidden_size = static_cast<std::size_t>(dval);
-
-    if (!extract_json_number(cfg_json, "intermediate_size", dval) || dval <= 0) {
-        err = "config.json missing valid intermediate_size";
-        return false;
-    }
-    cfg_.intermediate_size = static_cast<std::size_t>(dval);
-
-    if (!extract_json_number(cfg_json, "num_hidden_layers", dval) || dval <= 0) {
-        err = "config.json missing valid num_hidden_layers";
-        return false;
-    }
-    cfg_.num_hidden_layers = static_cast<std::size_t>(dval);
-
-    if (!extract_json_number(cfg_json, "num_attention_heads", dval) || dval <= 0) {
-        err = "config.json missing valid num_attention_heads";
-        return false;
-    }
-    cfg_.num_attention_heads = static_cast<std::size_t>(dval);
-
-    if (extract_json_number(cfg_json, "num_key_value_heads", dval) && dval > 0) {
-        cfg_.num_key_value_heads = static_cast<std::size_t>(dval);
-    } else {
+    auto require_int = [&](const char* key, double lo, double hi, std::size_t& dst) -> bool {
+        const int rc = extract_config_int(cfg_json, key, dval);
+        if (rc == 0) {
+            err = std::string("config.json missing ") + key;
+            return false;
+        }
+        if (rc < 0 || dval < lo || dval > hi) {
+            err = std::string("config.json invalid ") + key + " (expected integer in range)";
+            return false;
+        }
+        dst = static_cast<std::size_t>(dval);
+        return true;
+    };
+    auto optional_int = [&](const char* key, double lo, double hi, std::size_t& dst, bool& present) -> bool {
+        present = false;
+        const std::string pat = std::string("\"") + key + "\"";
+        if (cfg_json.find(pat) == std::string::npos) return true;
+        const int rc = extract_config_int(cfg_json, key, dval);
+        if (rc < 0 || dval < lo || dval > hi) {
+            err = std::string("config.json invalid ") + key + " (expected integer in range)";
+            return false;
+        }
+        dst = static_cast<std::size_t>(dval);
+        present = true;
+        return true;
+    };
+    // Upper bounds keep malformed configs from triggering enormous allocations.
+    constexpr double kMaxVocab = 4.0 * 1024 * 1024;
+    constexpr double kMaxHidden = 65536;
+    constexpr double kMaxLayers = 1024;
+    constexpr double kMaxPositions = 1 << 20;
+    if (!require_int("vocab_size", 1, kMaxVocab, cfg_.vocab_size)) return false;
+    if (!require_int("hidden_size", 1, kMaxHidden, cfg_.hidden_size)) return false;
+    if (!require_int("intermediate_size", 1, kMaxHidden * 16, cfg_.intermediate_size)) return false;
+    if (!require_int("num_hidden_layers", 1, kMaxLayers, cfg_.num_hidden_layers)) return false;
+    if (!require_int("num_attention_heads", 1, 4096, cfg_.num_attention_heads)) return false;
+    bool present = false;
+    if (!optional_int("num_key_value_heads", 1, 4096, cfg_.num_key_value_heads, present)) return false;
+    if (!present) {
         cfg_.num_key_value_heads = cfg_.num_attention_heads;
     }
-
-    if (extract_json_number(cfg_json, "head_dim", dval) && dval > 0) {
-        cfg_.head_dim = static_cast<std::size_t>(dval);
-    } else {
+    if (!optional_int("head_dim", 1, kMaxHidden, cfg_.head_dim, present)) return false;
+    if (!present) {
+        if (cfg_.hidden_size % cfg_.num_attention_heads != 0) {
+            err = "hidden_size must be divisible by num_attention_heads when head_dim is absent";
+            return false;
+        }
         cfg_.head_dim = cfg_.hidden_size / cfg_.num_attention_heads;
     }
-
-    if (extract_json_number(cfg_json, "max_position_embeddings", dval) && dval > 0) {
-        cfg_.max_position_embeddings = static_cast<std::size_t>(dval);
-    }
-    if (extract_json_number(cfg_json, "rms_norm_eps", dval) && dval > 0) {
+    if (!optional_int("max_position_embeddings", 1, kMaxPositions, cfg_.max_position_embeddings, present)) return false;
+    if (extract_json_number(cfg_json, "rms_norm_eps", dval) && std::isfinite(dval) && dval > 0) {
         cfg_.rms_norm_eps = static_cast<float>(dval);
     }
-    if (extract_json_number(cfg_json, "rope_theta", dval) && dval > 0) {
+    if (extract_json_number(cfg_json, "rope_theta", dval) && std::isfinite(dval) && dval > 0) {
         cfg_.rope_theta = static_cast<float>(dval);
     }
     bool bval = true;
     if (extract_json_bool_field(cfg_json, "tie_word_embeddings", bval)) {
         cfg_.tie_word_embeddings = bval;
     }
-    if (extract_json_number(cfg_json, "bos_token_id", dval)) {
-        cfg_.bos_token_id = static_cast<std::int32_t>(dval);
-    }
-    if (extract_json_number(cfg_json, "eos_token_id", dval)) {
-        cfg_.eos_token_id = static_cast<std::int32_t>(dval);
-    }
+    auto token_id_field = [&](const char* key, std::int32_t& dst) -> bool {
+        if (cfg_json.find(std::string("\"") + key + "\"") == std::string::npos) return true;
+        const int rc = extract_config_int(cfg_json, key, dval);
+        if (rc < 0 || dval < 0 || dval >= static_cast<double>(cfg_.vocab_size)) {
+            err = std::string("config.json invalid ") + key + " (expected integer in [0, vocab_size))";
+            return false;
+        }
+        dst = static_cast<std::int32_t>(dval);
+        return true;
+    };
+    if (!token_id_field("bos_token_id", cfg_.bos_token_id)) return false;
+    if (!token_id_field("eos_token_id", cfg_.eos_token_id)) return false;
     extract_json_str_field(cfg_json, "model_type", cfg_.model_type);
+
+    if ((cfg_.head_dim % 2) != 0) {
+        err = "head_dim must be even for RoPE";
+        return false;
+    }
 
     if (cfg_.num_attention_heads % cfg_.num_key_value_heads != 0) {
         err = "num_attention_heads must be a multiple of num_key_value_heads";
@@ -347,6 +534,37 @@ bool LlamaModel::load_from_dir(const std::string& model_dir,
     const std::size_t V = cfg_.vocab_size;
     const std::size_t Q_D = cfg_.num_attention_heads * cfg_.head_dim;
     const std::size_t KV_D = cfg_.num_key_value_heads * cfg_.head_dim;
+
+    // Exact dimension checks (not just element counts): a transposed
+    // [in, out] weight has the same number of elements as [out, in] but would
+    // be interpreted with the wrong layout.
+    if (!check_tensor_shape(sf, "model.embed_tokens.weight", {V, D}, err) ||
+        !check_tensor_shape(sf, "model.norm.weight", {D}, err)) {
+        return false;
+    }
+    if (sf.find_tensor("lm_head.weight") != nullptr &&
+        !check_tensor_shape(sf, "lm_head.weight", {V, D}, err)) {
+        return false;
+    }
+    for (std::size_t l = 0; l < cfg_.num_hidden_layers; ++l) {
+        const std::string p = "model.layers." + std::to_string(l) + ".";
+        if (!check_tensor_shape(sf, p + "input_layernorm.weight", {D}, err) ||
+            !check_tensor_shape(sf, p + "post_attention_layernorm.weight", {D}, err) ||
+            !check_tensor_shape(sf, p + "self_attn.q_proj.weight", {Q_D, D}, err) ||
+            !check_tensor_shape(sf, p + "self_attn.k_proj.weight", {KV_D, D}, err) ||
+            !check_tensor_shape(sf, p + "self_attn.v_proj.weight", {KV_D, D}, err) ||
+            !check_tensor_shape(sf, p + "self_attn.o_proj.weight", {D, Q_D}, err) ||
+            !check_tensor_shape(sf, p + "mlp.gate_proj.weight", {I, D}, err) ||
+            !check_tensor_shape(sf, p + "mlp.up_proj.weight", {I, D}, err) ||
+            !check_tensor_shape(sf, p + "mlp.down_proj.weight", {D, I}, err)) {
+            return false;
+        }
+    }
+    if (quant_mode_ == ModelQuantMode::Q8_0 &&
+        ((Q_D % kQ8GroupSize) != 0 || (KV_D % kQ8GroupSize) != 0)) {
+        err = "Q8_0 mode requires attention projection input dims to be multiples of 32";
+        return false;
+    }
 
     auto load_linear = [&](const std::string& name, std::size_t out_dim, std::size_t in_dim,
                            LinearWeight& dst) -> bool {
@@ -413,7 +631,10 @@ bool LlamaModel::load_from_dir(const std::string& model_dir,
     }
 
     // 3. Precompute RoPE cos/sin table
-    rope_max_pos_ = std::min<std::size_t>(cfg_.max_position_embeddings, 4096);
+    // Cover the full configured context (bounded by kMaxPositions at parse time).
+    // Previously capped at 4096, which silently clamped RoPE for positions
+    // 4096..8191 of SmolLM2 (max_position_embeddings = 8192).
+    rope_max_pos_ = cfg_.max_position_embeddings;
     const std::size_t half = cfg_.head_dim / 2;
     rope_cos_.resize(rope_max_pos_ * half);
     rope_sin_.resize(rope_max_pos_ * half);

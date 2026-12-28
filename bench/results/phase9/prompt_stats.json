@@ -1,0 +1,11 @@
+{
+  "bodies_per_file": 3000,
+  "max_tokens": 32,
+  "shared_prompt_tokens_min": 73,
+  "shared_prompt_tokens_max": 77,
+  "shared_common_prefix_tokens_all": 59,
+  "unique_prompt_tokens_min": 64,
+  "unique_prompt_tokens_max": 92,
+  "unique_max_consecutive_common_prefix_tokens": 5,
+  "note": "Every body is distinct (unique question number), so no prompt repeats within or across rounds; prefix reuse comes only from the shared leading text."
+}
