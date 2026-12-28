@@ -54,22 +54,28 @@ QuantErrorMetrics compute_quant_error(const float* ref,
 
 // Tiled FP32 GEMM: C[M, N] = A[M, K] * B[N, K]^T (B stored row-major as [N, K]).
 // Uses AVX2+FMA fast path when compiled with __AVX2__, portable C++20 fallback otherwise.
+// ldc: row stride of C in floats (0 = N, i.e. densely packed [M, N]). ldc must be >= N.
+// A non-zero ldc lets callers write an N-column slice straight into a wider row-major
+// matrix, avoiding a temporary buffer plus a strided copy.
 void gemm_f32(const float* A,
               const float* B,
               float* C,
               std::size_t M,
               std::size_t N,
-              std::size_t K) noexcept;
+              std::size_t K,
+              std::size_t ldc = 0) noexcept;
 
 // Quantized INT8 Q8_0 GEMM: C[M, N] = A[M, K] * dequant(B_q8[N, K/32])^T.
 // K must be a multiple of kQ8GroupSize (32). Quantizes activation rows to Q8_0 on the fly
 // and executes AVX2 integer dot-products when available.
+// ldc: row stride of C in floats (0 = N), see gemm_f32.
 void gemm_q8_0(const float* A,
                const BlockQ8_0* B_q8,
                float* C,
                std::size_t M,
                std::size_t N,
-               std::size_t K) noexcept;
+               std::size_t K,
+               std::size_t ldc = 0) noexcept;
 
 // Quantized INT4 Q4_0 GEMM: C[M, N] = A[M, K] * dequant(B_q4[N, K/32])^T.
 // K must be a multiple of kQ4GroupSize (32).

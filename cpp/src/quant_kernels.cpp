@@ -22,7 +22,11 @@ const char* active_simd_isa() noexcept {
 #endif
 }
 
-void quantize_q8_0(const float* src, BlockQ8_0* dst, std::size_t n) noexcept {
+namespace {
+
+// Scalar reference implementation (also the fallback for blocks containing NaN/Inf
+// and for builds without AVX2).
+void quantize_q8_0_scalar(const float* src, BlockQ8_0* dst, std::size_t n) noexcept {
     const std::size_t num_blocks = n / kQ8GroupSize;
     for (std::size_t b = 0; b < num_blocks; ++b) {
         const float* x = src + b * kQ8GroupSize;
@@ -52,6 +56,67 @@ void quantize_q8_0(const float* src, BlockQ8_0* dst, std::size_t n) noexcept {
             dst[b].qs[i] = static_cast<std::int8_t>(std::clamp(q, -127, 127));
         }
     }
+}
+
+#if defined(__AVX2__)
+// Phase 8: SIMD activation/weight quantization. Bit-identical to the scalar path for
+// finite inputs: same max-abs reduction value, same IEEE division for the inverse
+// scale, and cvtps_epi32 uses the same default round-to-nearest-even mode as lrintf.
+inline bool quantize_q8_0_block_avx2(const float* x, BlockQ8_0& dst) noexcept {
+    const __m256 v0 = _mm256_loadu_ps(x);
+    const __m256 v1 = _mm256_loadu_ps(x + 8);
+    const __m256 v2 = _mm256_loadu_ps(x + 16);
+    const __m256 v3 = _mm256_loadu_ps(x + 24);
+    const __m256 sign = _mm256_set1_ps(-0.0f);
+    const __m256 a0 = _mm256_andnot_ps(sign, v0);
+    const __m256 a1 = _mm256_andnot_ps(sign, v1);
+    const __m256 a2 = _mm256_andnot_ps(sign, v2);
+    const __m256 a3 = _mm256_andnot_ps(sign, v3);
+    // Finite check: |x| < +Inf for every lane (NaN compares false -> not finite).
+    const __m256 inf = _mm256_set1_ps(std::numeric_limits<float>::infinity());
+    const __m256 fin = _mm256_and_ps(_mm256_and_ps(_mm256_cmp_ps(a0, inf, _CMP_LT_OQ), _mm256_cmp_ps(a1, inf, _CMP_LT_OQ)),
+                                     _mm256_and_ps(_mm256_cmp_ps(a2, inf, _CMP_LT_OQ), _mm256_cmp_ps(a3, inf, _CMP_LT_OQ)));
+    if (_mm256_movemask_ps(fin) != 0xFF) {
+        return false;
+    }
+    // max is commutative for non-negative finite values, so amax matches the scalar scan.
+    const __m256 m = _mm256_max_ps(_mm256_max_ps(a0, a1), _mm256_max_ps(a2, a3));
+    const __m128 lo = _mm256_castps256_ps128(m);
+    const __m128 hi = _mm256_extractf128_ps(m, 1);
+    __m128 t = _mm_max_ps(lo, hi);
+    t = _mm_max_ps(t, _mm_movehl_ps(t, t));
+    t = _mm_max_ss(t, _mm_shuffle_ps(t, t, 1));
+    const float amax = _mm_cvtss_f32(t);
+    const float scale = amax / 127.0f;
+    const float inv_scale = (scale > 0.0f) ? (1.0f / scale) : 0.0f;
+    dst.scale = scale;
+    const __m256 vinv = _mm256_set1_ps(inv_scale);
+    const __m256i q0 = _mm256_cvtps_epi32(_mm256_mul_ps(v0, vinv));
+    const __m256i q1 = _mm256_cvtps_epi32(_mm256_mul_ps(v1, vinv));
+    const __m256i q2 = _mm256_cvtps_epi32(_mm256_mul_ps(v2, vinv));
+    const __m256i q3 = _mm256_cvtps_epi32(_mm256_mul_ps(v3, vinv));
+    // packs operates within 128-bit lanes; permute restores element order.
+    const __m256i p01 = _mm256_permute4x64_epi64(_mm256_packs_epi32(q0, q1), 0xD8);
+    const __m256i p23 = _mm256_permute4x64_epi64(_mm256_packs_epi32(q2, q3), 0xD8);
+    const __m256i p = _mm256_permute4x64_epi64(_mm256_packs_epi16(p01, p23), 0xD8);
+    _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst.qs), p);
+    return true;
+}
+#endif
+
+}  // namespace
+
+void quantize_q8_0(const float* src, BlockQ8_0* dst, std::size_t n) noexcept {
+#if defined(__AVX2__)
+    const std::size_t num_blocks = n / kQ8GroupSize;
+    for (std::size_t b = 0; b < num_blocks; ++b) {
+        if (!quantize_q8_0_block_avx2(src + b * kQ8GroupSize, dst[b])) {
+            quantize_q8_0_scalar(src + b * kQ8GroupSize, dst + b, kQ8GroupSize);
+        }
+    }
+#else
+    quantize_q8_0_scalar(src, dst, n);
+#endif
 }
 
 void dequantize_q8_0(const BlockQ8_0* src, float* dst, std::size_t n) noexcept {
@@ -257,12 +322,203 @@ inline void axpy_f32(float alpha, const float* x, float* y, std::size_t n) noexc
 
 }  // namespace
 
+namespace {
+
+// ---------------------------------------------------------------------------
+// F32 GEMM micro-kernel (Phase 8).
+//
+// Register blocking: an MR x NR tile of C is held in SIMD accumulators. For each
+// K-step the MR activation vectors are loaded once and reused across NR weight
+// rows, and each of the NR weight vectors is reused across MR activation rows.
+// The v0.7.0 kernel computed one independent dot product per output element, so
+// every weight row was re-read once per activation row and every activation row
+// once per weight row.
+//
+// ISA selection (compile time):
+//   * AVX-512F : 16-wide accumulators, masked tail loads for K % 16 != 0
+//   * AVX2+FMA : 8-wide accumulators (two per output), scalar tail
+//   * scalar   : portable fallback (the original dot-product loop)
+// The reduction order differs from the v0.7.0 kernel, so results may differ in
+// the last bits (verified against the Hugging Face FP32 reference).
+// ---------------------------------------------------------------------------
+
+#if defined(__AVX512F__)
+template <int MR, int NR>
+inline void gemm_f32_tile_avx512(const float* A, const float* B, float* C, std::size_t ldc, std::size_t K) noexcept {
+    __m512 acc[MR][NR];
+    for (int i = 0; i < MR; ++i) {
+        for (int j = 0; j < NR; ++j) {
+            acc[i][j] = _mm512_setzero_ps();
+        }
+    }
+    std::size_t k = 0;
+    for (; k + 16 <= K; k += 16) {
+        __m512 a[MR];
+        for (int i = 0; i < MR; ++i) {
+            a[i] = _mm512_loadu_ps(A + static_cast<std::size_t>(i) * K + k);
+        }
+        for (int j = 0; j < NR; ++j) {
+            const __m512 b = _mm512_loadu_ps(B + static_cast<std::size_t>(j) * K + k);
+            for (int i = 0; i < MR; ++i) {
+                acc[i][j] = _mm512_fmadd_ps(a[i], b, acc[i][j]);
+            }
+        }
+    }
+    if (k < K) {
+        const __mmask16 mask = static_cast<__mmask16>((1U << (K - k)) - 1U);
+        __m512 a[MR];
+        for (int i = 0; i < MR; ++i) {
+            a[i] = _mm512_maskz_loadu_ps(mask, A + static_cast<std::size_t>(i) * K + k);
+        }
+        for (int j = 0; j < NR; ++j) {
+            const __m512 b = _mm512_maskz_loadu_ps(mask, B + static_cast<std::size_t>(j) * K + k);
+            for (int i = 0; i < MR; ++i) {
+                acc[i][j] = _mm512_fmadd_ps(a[i], b, acc[i][j]);
+            }
+        }
+    }
+    for (int i = 0; i < MR; ++i) {
+        for (int j = 0; j < NR; ++j) {
+            C[static_cast<std::size_t>(i) * ldc + static_cast<std::size_t>(j)] = _mm512_reduce_add_ps(acc[i][j]);
+        }
+    }
+}
+#elif defined(__AVX2__)
+inline float hsum256_f32(__m256 v) noexcept {
+    const __m128 lo = _mm256_castps256_ps128(v);
+    const __m128 hi = _mm256_extractf128_ps(v, 1);
+    __m128 s = _mm_add_ps(lo, hi);
+    s = _mm_add_ps(s, _mm_movehl_ps(s, s));
+    s = _mm_add_ss(s, _mm_shuffle_ps(s, s, 1));
+    return _mm_cvtss_f32(s);
+}
+
+inline __m256 fmadd_f32(__m256 a, __m256 b, __m256 c) noexcept {
+#if defined(__FMA__)
+    return _mm256_fmadd_ps(a, b, c);
+#else
+    return _mm256_add_ps(c, _mm256_mul_ps(a, b));
+#endif
+}
+
+template <int MR, int NR>
+inline void gemm_f32_tile_avx2(const float* A, const float* B, float* C, std::size_t ldc, std::size_t K) noexcept {
+    __m256 acc[MR][NR][2];
+    for (int i = 0; i < MR; ++i) {
+        for (int j = 0; j < NR; ++j) {
+            acc[i][j][0] = _mm256_setzero_ps();
+            acc[i][j][1] = _mm256_setzero_ps();
+        }
+    }
+    std::size_t k = 0;
+    for (; k + 16 <= K; k += 16) {
+        __m256 a0[MR];
+        __m256 a1[MR];
+        for (int i = 0; i < MR; ++i) {
+            a0[i] = _mm256_loadu_ps(A + static_cast<std::size_t>(i) * K + k);
+            a1[i] = _mm256_loadu_ps(A + static_cast<std::size_t>(i) * K + k + 8);
+        }
+        for (int j = 0; j < NR; ++j) {
+            const float* bj = B + static_cast<std::size_t>(j) * K + k;
+            const __m256 b0 = _mm256_loadu_ps(bj);
+            const __m256 b1 = _mm256_loadu_ps(bj + 8);
+            for (int i = 0; i < MR; ++i) {
+                acc[i][j][0] = fmadd_f32(a0[i], b0, acc[i][j][0]);
+                acc[i][j][1] = fmadd_f32(a1[i], b1, acc[i][j][1]);
+            }
+        }
+    }
+    for (; k + 8 <= K; k += 8) {
+        __m256 a0[MR];
+        for (int i = 0; i < MR; ++i) {
+            a0[i] = _mm256_loadu_ps(A + static_cast<std::size_t>(i) * K + k);
+        }
+        for (int j = 0; j < NR; ++j) {
+            const __m256 b0 = _mm256_loadu_ps(B + static_cast<std::size_t>(j) * K + k);
+            for (int i = 0; i < MR; ++i) {
+                acc[i][j][0] = fmadd_f32(a0[i], b0, acc[i][j][0]);
+            }
+        }
+    }
+    for (int i = 0; i < MR; ++i) {
+        for (int j = 0; j < NR; ++j) {
+            float sum = hsum256_f32(_mm256_add_ps(acc[i][j][0], acc[i][j][1]));
+            for (std::size_t kk = k; kk < K; ++kk) {
+                sum += A[static_cast<std::size_t>(i) * K + kk] * B[static_cast<std::size_t>(j) * K + kk];
+            }
+            C[static_cast<std::size_t>(i) * ldc + static_cast<std::size_t>(j)] = sum;
+        }
+    }
+}
+#endif
+
+#if defined(__AVX512F__) || defined(__AVX2__)
+template <int MR, int NR>
+inline void gemm_f32_tile(const float* A, const float* B, float* C, std::size_t ldc, std::size_t K) noexcept {
+#if defined(__AVX512F__)
+    gemm_f32_tile_avx512<MR, NR>(A, B, C, ldc, K);
+#else
+    gemm_f32_tile_avx2<MR, NR>(A, B, C, ldc, K);
+#endif
+}
+
+// Processes an MR-row panel (MR rows starting at A) against all N weight rows.
+template <int MR>
+inline void gemm_f32_panel(const float* A, const float* B, float* C, std::size_t ldc, std::size_t N, std::size_t K) noexcept {
+    constexpr int kNR = 6;
+    std::size_t n = 0;
+    for (; n + kNR <= N; n += kNR) {
+        gemm_f32_tile<MR, kNR>(A, B + n * K, C + n, ldc, K);
+    }
+    // Tail columns: one weight row at a time.
+    for (; n < N; ++n) {
+        gemm_f32_tile<MR, 1>(A, B + n * K, C + n, ldc, K);
+    }
+}
+#endif
+
+}  // namespace
+
 void gemm_f32(const float* A,
               const float* B,
               float* C,
               std::size_t M,
               std::size_t N,
-              std::size_t K) noexcept {
+              std::size_t K,
+              std::size_t ldc) noexcept {
+    const std::size_t ldc_eff = (ldc == 0) ? N : ldc;
+#if defined(__AVX512F__) || defined(__AVX2__)
+    constexpr std::size_t kMR = 4;
+    std::size_t m = 0;
+    if (M == 1) {
+        // GEMV: a 1 x 8 tile keeps eight independent accumulators in flight.
+        std::size_t n = 0;
+        for (; n + 8 <= N; n += 8) {
+            gemm_f32_tile<1, 8>(A, B + n * K, C + n, ldc_eff, K);
+        }
+        for (; n < N; ++n) {
+            gemm_f32_tile<1, 1>(A, B + n * K, C + n, ldc_eff, K);
+        }
+        return;
+    }
+    // Cache blocking (Phase 8): sweep M-panels inside N-panels of kPanelN columns so a
+    // weight panel stays in L2 while it is reused by every activation row, instead of
+    // re-streaming the whole weight matrix once per 4-row M panel.
+    constexpr std::size_t kPanelN = 192;  // multiple of the 6-column tile
+    for (std::size_t p0 = 0; p0 < N; p0 += kPanelN) {
+        const std::size_t pn = std::min(kPanelN, N - p0);
+        m = 0;
+        for (; m + kMR <= M; m += kMR) {
+            gemm_f32_panel<4>(A + m * K, B + p0 * K, C + m * ldc_eff + p0, ldc_eff, pn, K);
+        }
+        switch (M - m) {
+            case 3: gemm_f32_panel<3>(A + m * K, B + p0 * K, C + m * ldc_eff + p0, ldc_eff, pn, K); break;
+            case 2: gemm_f32_panel<2>(A + m * K, B + p0 * K, C + m * ldc_eff + p0, ldc_eff, pn, K); break;
+            case 1: gemm_f32_panel<1>(A + m * K, B + p0 * K, C + m * ldc_eff + p0, ldc_eff, pn, K); break;
+            default: break;
+        }
+    }
+#else
     constexpr std::size_t kTileM = 4;
     constexpr std::size_t kTileN = 4;
 
@@ -272,13 +528,14 @@ void gemm_f32(const float* A,
             const std::size_t n_end = std::min(n0 + kTileN, N);
             for (std::size_t m = m0; m < m_end; ++m) {
                 const float* a_row = A + m * K;
-                float* c_row = C + m * N;
+                float* c_row = C + m * ldc_eff;
                 for (std::size_t n = n0; n < n_end; ++n) {
                     c_row[n] = dot_f32(a_row, B + n * K, K);
                 }
             }
         }
     }
+#endif
 }
 
 namespace {
@@ -418,7 +675,9 @@ void gemm_q8_0(const float* A,
                float* C,
                std::size_t M,
                std::size_t N,
-               std::size_t K) noexcept {
+               std::size_t K,
+               std::size_t ldc) noexcept {
+    const std::size_t ldc_eff = (ldc == 0) ? N : ldc;
     const std::size_t nb = K / kQ8GroupSize;
     if (M == 0 || N == 0) {
         return;
@@ -433,43 +692,50 @@ void gemm_q8_0(const float* A,
 #if defined(__AVX2__)
     constexpr std::size_t kMR = 4;
     constexpr std::size_t kNR = 4;
+    // Cache blocking (Phase 8): for M > 1 sweep all activation rows inside panels of
+    // kPanelN weight rows so each weight panel is re-read from L2 instead of DRAM.
+    constexpr std::size_t kPanelN = 384;  // multiple of kNR
+    const std::size_t panel = (M > 1) ? kPanelN : N;
+    for (std::size_t p0 = 0; p0 < N; p0 += panel) {
+    const std::size_t p1 = std::min(p0 + panel, N);
     std::size_t m = 0;
     for (; m + kMR <= M; m += kMR) {
         const BlockQ8_0* a_rows[kMR];
         float* c_rows[kMR];
         for (std::size_t i = 0; i < kMR; ++i) {
             a_rows[i] = a_q8.data() + (m + i) * nb;
-            c_rows[i] = C + (m + i) * N;
+            c_rows[i] = C + (m + i) * ldc_eff;
         }
-        std::size_t n = 0;
-        for (; n + kNR <= N; n += kNR) {
+        std::size_t n = p0;
+        for (; n + kNR <= p1; n += kNR) {
             const BlockQ8_0* b_rows[kNR] = {B_q8 + (n + 0) * nb, B_q8 + (n + 1) * nb,
                                             B_q8 + (n + 2) * nb, B_q8 + (n + 3) * nb};
             gemm_q8_tile<4, 4>(a_rows, b_rows, c_rows, n, nb);
         }
-        for (; n < N; ++n) {
+        for (; n < p1; ++n) {
             const BlockQ8_0* b_rows[1] = {B_q8 + n * nb};
             gemm_q8_tile<4, 1>(a_rows, b_rows, c_rows, n, nb);
         }
     }
     for (; m < M; ++m) {
         const BlockQ8_0* a_rows[1] = {a_q8.data() + m * nb};
-        float* c_rows[1] = {C + m * N};
-        std::size_t n = 0;
-        for (; n + kNR <= N; n += kNR) {
+        float* c_rows[1] = {C + m * ldc_eff};
+        std::size_t n = p0;
+        for (; n + kNR <= p1; n += kNR) {
             const BlockQ8_0* b_rows[kNR] = {B_q8 + (n + 0) * nb, B_q8 + (n + 1) * nb,
                                             B_q8 + (n + 2) * nb, B_q8 + (n + 3) * nb};
             gemm_q8_tile<1, 4>(a_rows, b_rows, c_rows, n, nb);
         }
-        for (; n < N; ++n) {
+        for (; n < p1; ++n) {
             const BlockQ8_0* b_rows[1] = {B_q8 + n * nb};
             gemm_q8_tile<1, 1>(a_rows, b_rows, c_rows, n, nb);
         }
     }
+    }
 #else
     for (std::size_t m = 0; m < M; ++m) {
         const BlockQ8_0* a_row = a_q8.data() + m * nb;
-        float* c_row = C + m * N;
+        float* c_row = C + m * ldc_eff;
         for (std::size_t n = 0; n < N; ++n) {
             c_row[n] = dot_q8_0_scalar(a_row, B_q8 + n * nb, nb);
         }

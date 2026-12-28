@@ -538,3 +538,72 @@ Measured via `./build-release/bench_real_model --mode bench_batched_decode --thr
 ### 4. Verification & Honest Limitations
 - **Verification**: Release (0 warnings), **ASan+UBSan**, and **TSan** all pass 33/33 C++20 tests (including `test_sampling_unit_and_validation`, `test_seeded_sampling_reproducible_across_preemption`, `test_chunked_prefill_and_http_validation`, and `test_real_model_batched_decode_and_sampling`); `pybind11` and `inferctl` (`go vet`, `go test -race`) pass.
 - **Limitations**: CPU-only execution; `forward_decode_batch` allocates per-call scratch vectors (allocation-free decode & kernel profiling are planned for Phase 8); prefill and decode batches are executed in separate passes within a step rather than fused into a single ragged prefill+decode GEMM; streaming SSE clients can still observe a partial prefix of a multi-token stop sequence emitted on an earlier token before the stop string completes.
+
+## Phase 8: Real-Model Kernel Profiling and Optimization (v0.8.0)
+
+Phase 8 profiles the SmolLM2-135M forward pass with explicit per-op wall-clock timers (no hardware performance counters are available on this machine) and optimizes the dominant hotspots found: the FP32 GEMM/GEMV micro-kernel, cache blocking of weight panels, removal of per-thread temporary buffers in multi-token projections, SIMD Q8_0 quantization, and serial prefill attention / SwiGLU.
+
+### 1. Per-Op Profiler
+- `cpp/include/infer/op_profile.hpp` / `cpp/src/op_profile.cpp`: a sequential lap timer attributes the time between consecutive phase boundaries to one of 13 ops (`scratch_alloc`, `attn_rmsnorm`, `qkv_proj`, `rope_kv_write`, `paged_attention`, `o_proj_residual`, `ffn_rmsnorm`, `gate_up_proj`, `swiglu`, `down_proj_residual`, `final_rmsnorm`, `lm_head`) separately for `prefill`, `decode_single` and `decode_batch`. It is disabled by default (one relaxed atomic load per forward pass) and only enabled by the benchmark.
+- `./build-release/bench_real_model --mode profile --quant f32|q8_0 --threads 8 --max-new-tokens 64` prints a JSON breakdown: 14 prefills of a 128-token prompt (5 standalone + 1 before single decode + 8 before batched decode), 64 single-sequence decode steps and 64 fused batched decode steps at batch 8.
+- Raw profiles: `bench/results/phase8/op_profile_{before_v070,after}_{f32,q8_0}.json`. The v0.7.0 baseline was profiled with the same timers patched into a copy of commit `c2807a5` (instrumentation only).
+
+Profile totals (single run each, profiling enabled, 8 threads; indicative breakdown, not the A/B measurement):
+
+| Phase | F32 v0.7.0 | F32 v0.8.0 | Q8_0 v0.7.0 | Q8_0 v0.8.0 |
+|---|---:|---:|---:|---:|
+| prefill (14 x 128 tokens) | 3921.6 ms | 1472.7 ms | 3343.5 ms | 1754.2 ms |
+| decode_single (64 steps) | 1259.0 ms | 1176.9 ms | 653.9 ms | 702.5 ms |
+| decode_batch (64 steps, B=8) | 2475.3 ms | 1769.5 ms | 1720.0 ms | 1280.2 ms |
+
+Hotspots in v0.7.0: linear projections (gate/up, down, QKV, O, LM head) dominate every phase (about 70-85% of time). In prefill, `paged_attention` was serial (16-18%) and SwiGLU was serial and fused into the `gate_up_proj` interval (the v0.7.0 `gate_up_proj` share of 33-41% includes SwiGLU). `scratch_alloc` (per-call activation buffers) is <= 0.5% in every phase, so allocation-free decode was not pursued.
+
+### 2. Optimizations
+- **FP32 GEMM/GEMV micro-kernel** (`cpp/src/quant_kernels.cpp`): register-blocked MR x NR tiles with AVX-512F (16-wide accumulators, masked K tail) or AVX2+FMA (two 8-wide accumulators per output) selected at compile time; GEMV (`M == 1`) uses a 1 x 8 tile with eight independent accumulators. Portable scalar fallback otherwise. The reduction order differs from v0.7.0, so F32 logits differ in the last bits (max abs diff 1.8e-5 on the verification logits) while HF agreement is unchanged.
+- **Cache blocking**: for `M > 1`, M-panels are swept inside N-panels of weight rows (192 columns for F32, 384 for Q8_0) so a weight panel is reused from cache across activation rows instead of re-streaming the whole weight matrix per row panel.
+- **No temporary buffers in threaded projections**: `gemm_f32` / `gemm_q8_0` take an optional output row stride `ldc`, so each thread writes its column slice of a multi-token (`M > 1`) projection straight into the output matrix instead of allocating a temporary and copying it back strided.
+- **SIMD Q8_0 quantization**: AVX2 activation/weight quantization, bit-identical to the scalar path for finite inputs (non-finite blocks fall back to the scalar reference). Q8_0 verification logits are bit-identical to v0.7.0.
+- **Parallel prefill attention**: `forward_batch` now parallelizes GQA paged attention across `S * H` (token, head) pairs, the same decomposition already used by batched decode; each pair writes a disjoint output slice.
+- **Parallel SwiGLU**: the elementwise SwiGLU is split across the worker pool when `S * I >= 4096`.
+
+### 3. Interleaved A/B vs v0.7.0 (SmolLM2-135M, 8 threads, median of 5 interleaved rounds, order alternated per round)
+
+Baseline: commit `c2807a5` (v0.7.0) built in a separate directory with the same Release flags. Raw output: `bench/results/phase8/ab/`. Spread = (max - min) / median. The machine is a shared 8-vCPU VM, hence the large spread in some cells.
+
+Prefill / TTFT (`--mode bench_prefix`, 6 requests sharing a long system prefix):
+
+| Mode | Metric | v0.7.0 median [min, max] | v0.8.0 median [min, max] | Speedup |
+|---|---|---:|---:|---:|
+| F32, prefix cache off | mean TTFT | 274.08 ms [256.47, 281.61] | 112.41 ms [104.78, 120.79] | **2.44x** |
+| F32, prefix cache off | gen tok/s | 27.81 [26.89, 29.17] | 44.05 [40.07, 49.02] | 1.58x |
+| F32, prefix cache on | mean TTFT | 58.78 ms [56.71, 61.71] | 31.69 ms [28.98, 37.23] | **1.86x** |
+| F32, prefix cache on | gen tok/s | 45.26 [42.79, 48.85] | 56.34 [48.00, 57.62] | 1.25x |
+| Q8_0, prefix cache off | mean TTFT | 288.13 ms [274.29, 311.53] | 143.00 ms [130.97, 157.70] | **2.02x** |
+| Q8_0, prefix cache off | gen tok/s | 34.55 [32.03, 35.20] | 49.65 [47.94, 54.01] | 1.44x |
+| Q8_0, prefix cache on | mean TTFT | 50.79 ms [48.96, 55.66] | 29.90 ms [25.33, 30.51] | **1.70x** |
+| Q8_0, prefix cache on | gen tok/s | 71.32 [65.70, 76.22] | 82.82 [74.34, 85.83] | 1.16x |
+
+Decode throughput (`--mode bench_batched_decode`, 16 generated tokens; "batched" = fused cross-sequence decode, "unbatched" = one sequence at a time):
+
+| Quant | Concurrency | v0.7.0 batched tok/s [min, max] | v0.8.0 batched tok/s [min, max] | Ratio | v0.7.0 unbatched tok/s | v0.8.0 unbatched tok/s | Ratio |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| F32 | 1 | 47.78 [45.59, 51.79] | 54.00 [49.53, 56.72] | 1.13x | 48.07 | 51.74 | 1.08x |
+| F32 | 2 | 71.65 [69.03, 84.58] | 85.99 [79.84, 91.96] | 1.20x | 47.53 | 51.67 | 1.09x |
+| F32 | 4 | 111.42 [103.76, 124.60] | 134.62 [127.90, 142.91] | 1.21x | 49.94 | 55.80 | 1.12x |
+| F32 | 8 | 148.02 [127.40, 152.17] | 191.79 [138.50, 214.88] | 1.30x | 50.51 | 56.92 | 1.13x |
+| Q8_0 | 1 | 97.07 [81.90, 106.19] | 102.49 [73.00, 119.73] | 1.06x | 91.60 | 89.66 | 0.98x |
+| Q8_0 | 2 | 132.92 [125.17, 138.19] | 149.07 [121.16, 154.47] | 1.12x | 95.55 | 92.29 | 0.97x |
+| Q8_0 | 4 | 180.94 [154.29, 203.24] | 225.38 [203.53, 231.88] | 1.25x | 97.19 | 96.14 | 0.99x |
+| Q8_0 | 8 | 198.08 [191.46, 221.44] | 287.48 [263.98, 306.44] | **1.45x** | 98.25 | 101.10 | 1.03x |
+
+Single-sequence decode (`M == 1`, memory-bandwidth-bound GEMV, and for the unbatched scheduler path also one sequence per step) is essentially unchanged: F32 gains about 8-13%, Q8_0 is within noise (0.97-1.06x). All 40 equivalence checks in the A/B runs (batched vs unbatched, cached vs uncached prefix) reported exact token matches.
+
+### 4. Correctness
+- **HF F32 reference** (`scripts/verify_reference.py`): tokenizer exact, 96/96 greedy tokens match, `max_abs_err = 3.4e-5`, Gettysburg perplexity `9.7502` vs HF `9.7501` (unchanged from v0.6.0/v0.7.0).
+- **Q8_0 vs v0.7.0**: verification logits bit-identical; vs HF, PPL `9.8538` (same as v0.7.0).
+- **F32 vs v0.7.0**: same greedy tokens on all 4 verification prompts; logits differ by at most 1.8e-5 due to the new reduction order.
+
+### 5. Verification & Honest Limitations
+- **Verification**: clean Release build with `-Wall -Wextra -Wpedantic` (0 warnings); all 35 C++ tests pass in Release, ASan+UBSan and TSan; `pybind11` import, `go vet` and `go test -race ./...` in `tools/inferctl` pass.
+- **TSan runtime**: the full TSan suite takes about 450 s wall time both for v0.7.0 (453 s) and for this version (450-451 s), because sanitizer builds disable `-march=native` (scalar kernels) and TSan instruments the real-model tests. It completes and passes; when stdout is redirected to a file it is block-buffered, so a running suite can look stalled until it exits. No deadlock or race was found, and no workload was reduced.
+- **Limitations**: CPU-only; single-sequence decode is not meaningfully faster; weight packing / VNNI-style layouts and thread-pool wake-up overhead were not changed; per-call scratch allocations remain (measured <= 0.5% of forward time); Q4_0 / mixed precision for the real model was not added in this release; the known SSE partial stop-sequence leak remains (planned for Phase 9).

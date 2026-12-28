@@ -1,4 +1,5 @@
 #include "infer/llama_model.hpp"
+#include "infer/op_profile.hpp"
 #include "infer/scheduler.hpp"
 #include "infer/tokenizer.hpp"
 
@@ -11,6 +12,7 @@
 #include <fstream>
 #include <iomanip>
 #include <iostream>
+#include <memory>
 #include <string>
 #include <thread>
 #include <vector>
@@ -389,6 +391,90 @@ int main(int argc, char** argv) {
         }
         std::cout << "[EQUIVALENCE] batched_vs_unbatched_exact=" << (all_exact ? "YES" : "NO") << "\n";
         return all_exact ? 0 : 2;
+    }
+
+    if (mode == "profile") {
+        // Per-op wall-clock breakdown of the SmolLM2 forward pass.
+        //   prefill: one forward over a prompt of `prompt_len` tokens
+        //   decode_single: single-sequence greedy decode (forward_batch with S == 1)
+        //   decode_batch: fused cross-sequence decode of `batch` sequences
+        infer::LlamaModel model;
+        infer::BpeTokenizer tok;
+        std::string err;
+        if (!tok.load_from_file(model_dir + "/tokenizer.json", err) ||
+            !model.load_from_dir(model_dir, qmode, threads, err)) {
+            std::cerr << "load error: " << err << "\n";
+            return 1;
+        }
+        const std::size_t prompt_len = 128;
+        const std::size_t decode_steps = std::max<std::size_t>(max_new_tokens, 32);
+        const std::size_t batch = 8;
+        const auto& cfg = model.config();
+
+        auto make_kv = [&](std::size_t blocks) {
+            infer::KVCacheConfig kv_cfg;
+            kv_cfg.num_blocks = blocks;
+            kv_cfg.block_size_tokens = 16;
+            kv_cfg.num_layers = cfg.num_hidden_layers;
+            kv_cfg.num_kv_heads = cfg.num_key_value_heads;
+            kv_cfg.head_dim = cfg.head_dim;
+            kv_cfg.enable_prefix_caching = false;
+            return std::make_unique<infer::PagedKVCache>(kv_cfg);
+        };
+        std::vector<std::int32_t> prompt(prompt_len);
+        for (std::size_t i = 0; i < prompt_len; ++i) prompt[i] = static_cast<std::int32_t>(100 + (i * 37) % 4000);
+        std::vector<float> logits(cfg.vocab_size * batch);
+
+        infer::op_profile::reset();
+        infer::op_profile::set_enabled(true);
+        // Prefill
+        for (int rep = 0; rep < 5; ++rep) {
+            auto kv = make_kv(256);
+            kv->allocate_sequence(1, prompt);
+            model.forward_batch(*kv, 1, prompt.data(), prompt_len, 0, true, logits.data(), nullptr);
+            kv->free_sequence(1);
+        }
+        // Single-sequence decode
+        {
+            auto kv = make_kv(256);
+            kv->allocate_sequence(1, prompt);
+            model.forward_batch(*kv, 1, prompt.data(), prompt_len, 0, true, logits.data(), nullptr);
+            std::int32_t next = infer::LlamaModel::argmax(logits.data(), cfg.vocab_size);
+            for (std::size_t t = 0; t < decode_steps; ++t) {
+                kv->append_token(1, 1);
+                model.forward_batch(*kv, 1, &next, 1, prompt_len + t, true, logits.data(), nullptr);
+                next = infer::LlamaModel::argmax(logits.data(), cfg.vocab_size);
+            }
+            kv->free_sequence(1);
+        }
+        // Batched decode
+        {
+            auto kv = make_kv(1024);
+            std::vector<infer::DecodeSlot> slots(batch);
+            for (std::size_t b = 0; b < batch; ++b) {
+                kv->allocate_sequence(b + 1, prompt);
+                model.forward_batch(*kv, b + 1, prompt.data(), prompt_len, 0, true, logits.data(), nullptr);
+                slots[b].seq_id = b + 1;
+                slots[b].token = infer::LlamaModel::argmax(logits.data(), cfg.vocab_size);
+                slots[b].pos = prompt_len;
+                slots[b].write_kv = true;
+            }
+            for (std::size_t t = 0; t < decode_steps; ++t) {
+                for (std::size_t b = 0; b < batch; ++b) {
+                    kv->append_token(b + 1, 1);
+                    slots[b].pos = prompt_len + t;
+                }
+                model.forward_decode_batch(*kv, slots, logits.data());
+                for (std::size_t b = 0; b < batch; ++b) {
+                    slots[b].token = infer::LlamaModel::argmax(logits.data() + b * cfg.vocab_size, cfg.vocab_size);
+                }
+            }
+            for (std::size_t b = 0; b < batch; ++b) kv->free_sequence(b + 1);
+        }
+        infer::op_profile::set_enabled(false);
+        const std::string label = std::string("quant=") + quant_str + " threads=" + std::to_string(threads);
+        infer::op_profile::report(label.c_str());
+        return 0;
     }
 
     return 0;

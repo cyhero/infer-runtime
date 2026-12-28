@@ -1,0 +1,40 @@
+### round=1 variant=before quant=f32 mode=bench_prefix
+[PREFIX_OFF] quant=f32 threads=8 reqs=6 prompt_toks=885 cached_toks=0 skipped_metric=0 kv_hit_blocks=0 mean_ttft_ms=273.19 mean_lat_ms=575.70 wall_s=3.458 gen_tok_s=27.76 total_tok_s=283.66
+[PREFIX_ON ] quant=f32 threads=8 reqs=6 prompt_toks=885 cached_toks=768 skipped_metric=768 kv_hit_blocks=48 mean_ttft_ms=60.83 mean_lat_ms=373.14 wall_s=2.243 gen_tok_s=42.79 total_tok_s=437.30
+[EQUIVALENCE] cached_vs_uncached_exact_match=YES
+### round=1 variant=after quant=f32 mode=bench_prefix
+[PREFIX_OFF] quant=f32 threads=8 reqs=6 prompt_toks=885 cached_toks=0 skipped_metric=0 kv_hit_blocks=0 mean_ttft_ms=113.43 mean_lat_ms=398.46 wall_s=2.395 gen_tok_s=40.08 total_tok_s=409.53
+[PREFIX_ON ] quant=f32 threads=8 reqs=6 prompt_toks=885 cached_toks=768 skipped_metric=768 kv_hit_blocks=48 mean_ttft_ms=37.23 mean_lat_ms=332.51 wall_s=2.000 gen_tok_s=48.00 total_tok_s=490.50
+[EQUIVALENCE] cached_vs_uncached_exact_match=YES
+### round=2 variant=after quant=f32 mode=bench_prefix
+[PREFIX_OFF] quant=f32 threads=8 reqs=6 prompt_toks=885 cached_toks=0 skipped_metric=0 kv_hit_blocks=0 mean_ttft_ms=120.79 mean_lat_ms=398.47 wall_s=2.396 gen_tok_s=40.07 total_tok_s=409.47
+[PREFIX_ON ] quant=f32 threads=8 reqs=6 prompt_toks=885 cached_toks=768 skipped_metric=768 kv_hit_blocks=48 mean_ttft_ms=33.13 mean_lat_ms=285.49 wall_s=1.718 gen_tok_s=55.88 total_tok_s=571.03
+[EQUIVALENCE] cached_vs_uncached_exact_match=YES
+### round=2 variant=before quant=f32 mode=bench_prefix
+[PREFIX_OFF] quant=f32 threads=8 reqs=6 prompt_toks=885 cached_toks=0 skipped_metric=0 kv_hit_blocks=0 mean_ttft_ms=281.61 mean_lat_ms=594.14 wall_s=3.570 gen_tok_s=26.89 total_tok_s=274.77
+[PREFIX_ON ] quant=f32 threads=8 reqs=6 prompt_toks=885 cached_toks=768 skipped_metric=768 kv_hit_blocks=48 mean_ttft_ms=56.71 mean_lat_ms=326.75 wall_s=1.965 gen_tok_s=48.85 total_tok_s=499.14
+[EQUIVALENCE] cached_vs_uncached_exact_match=YES
+### round=3 variant=before quant=f32 mode=bench_prefix
+[PREFIX_OFF] quant=f32 threads=8 reqs=6 prompt_toks=885 cached_toks=0 skipped_metric=0 kv_hit_blocks=0 mean_ttft_ms=274.08 mean_lat_ms=574.59 wall_s=3.452 gen_tok_s=27.81 total_tok_s=284.22
+[PREFIX_ON ] quant=f32 threads=8 reqs=6 prompt_toks=885 cached_toks=768 skipped_metric=768 kv_hit_blocks=48 mean_ttft_ms=57.12 mean_lat_ms=349.22 wall_s=2.099 gen_tok_s=45.73 total_tok_s=467.30
+[EQUIVALENCE] cached_vs_uncached_exact_match=YES
+### round=3 variant=after quant=f32 mode=bench_prefix
+[PREFIX_OFF] quant=f32 threads=8 reqs=6 prompt_toks=885 cached_toks=0 skipped_metric=0 kv_hit_blocks=0 mean_ttft_ms=107.87 mean_lat_ms=359.56 wall_s=2.162 gen_tok_s=44.40 total_tok_s=453.68
+[PREFIX_ON ] quant=f32 threads=8 reqs=6 prompt_toks=885 cached_toks=768 skipped_metric=768 kv_hit_blocks=48 mean_ttft_ms=31.09 mean_lat_ms=276.89 wall_s=1.666 gen_tok_s=57.62 total_tok_s=588.85
+[EQUIVALENCE] cached_vs_uncached_exact_match=YES
+### round=4 variant=after quant=f32 mode=bench_prefix
+[PREFIX_OFF] quant=f32 threads=8 reqs=6 prompt_toks=885 cached_toks=0 skipped_metric=0 kv_hit_blocks=0 mean_ttft_ms=112.41 mean_lat_ms=362.56 wall_s=2.180 gen_tok_s=44.05 total_tok_s=450.10
+[PREFIX_ON ] quant=f32 threads=8 reqs=6 prompt_toks=885 cached_toks=768 skipped_metric=768 kv_hit_blocks=48 mean_ttft_ms=28.98 mean_lat_ms=280.08 wall_s=1.685 gen_tok_s=56.98 total_tok_s=582.31
+[EQUIVALENCE] cached_vs_uncached_exact_match=YES
+### round=4 variant=before quant=f32 mode=bench_prefix
+[PREFIX_OFF] quant=f32 threads=8 reqs=6 prompt_toks=885 cached_toks=0 skipped_metric=0 kv_hit_blocks=0 mean_ttft_ms=256.47 mean_lat_ms=547.81 wall_s=3.291 gen_tok_s=29.17 total_tok_s=298.06
+[PREFIX_ON ] quant=f32 threads=8 reqs=6 prompt_toks=885 cached_toks=768 skipped_metric=768 kv_hit_blocks=48 mean_ttft_ms=61.71 mean_lat_ms=352.75 wall_s=2.121 gen_tok_s=45.26 total_tok_s=462.46
+[EQUIVALENCE] cached_vs_uncached_exact_match=YES
+### round=5 variant=before quant=f32 mode=bench_prefix
+[PREFIX_OFF] quant=f32 threads=8 reqs=6 prompt_toks=885 cached_toks=0 skipped_metric=0 kv_hit_blocks=0 mean_ttft_ms=280.49 mean_lat_ms=568.58 wall_s=3.416 gen_tok_s=28.10 total_tok_s=287.14
+[PREFIX_ON ] quant=f32 threads=8 reqs=6 prompt_toks=885 cached_toks=768 skipped_metric=768 kv_hit_blocks=48 mean_ttft_ms=58.78 mean_lat_ms=354.05 wall_s=2.129 gen_tok_s=45.09 total_tok_s=460.78
+[EQUIVALENCE] cached_vs_uncached_exact_match=YES
+### round=5 variant=after quant=f32 mode=bench_prefix
+[PREFIX_OFF] quant=f32 threads=8 reqs=6 prompt_toks=885 cached_toks=0 skipped_metric=0 kv_hit_blocks=0 mean_ttft_ms=104.78 mean_lat_ms=325.65 wall_s=1.958 gen_tok_s=49.02 total_tok_s=500.96
+[PREFIX_ON ] quant=f32 threads=8 reqs=6 prompt_toks=885 cached_toks=768 skipped_metric=768 kv_hit_blocks=48 mean_ttft_ms=31.69 mean_lat_ms=283.15 wall_s=1.704 gen_tok_s=56.34 total_tok_s=575.71
+[EQUIVALENCE] cached_vs_uncached_exact_match=YES

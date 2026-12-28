@@ -1,0 +1,53 @@
+{
+  "label": "quant=f32 threads=8",
+  "phases": {
+    "prefill": {
+      "total_ms": 3921.615,
+      "ops": [
+        {"op": "attn_rmsnorm", "calls": 420, "ms": 37.585, "us_per_call": 89.49, "pct": 0.96},
+        {"op": "qkv_proj", "calls": 420, "ms": 454.325, "us_per_call": 1081.73, "pct": 11.59},
+        {"op": "rope_kv_write", "calls": 420, "ms": 45.208, "us_per_call": 107.64, "pct": 1.15},
+        {"op": "paged_attention", "calls": 420, "ms": 638.507, "us_per_call": 1520.25, "pct": 16.28},
+        {"op": "o_proj_residual", "calls": 420, "ms": 276.039, "us_per_call": 657.24, "pct": 7.04},
+        {"op": "ffn_rmsnorm", "calls": 420, "ms": 37.490, "us_per_call": 89.26, "pct": 0.96},
+        {"op": "gate_up_proj", "calls": 420, "ms": 1600.086, "us_per_call": 3809.73, "pct": 40.80},
+        {"op": "down_proj_residual", "calls": 420, "ms": 776.955, "us_per_call": 1849.89, "pct": 19.81},
+        {"op": "final_rmsnorm", "calls": 14, "ms": 0.018, "us_per_call": 1.29, "pct": 0.00},
+        {"op": "lm_head", "calls": 14, "ms": 47.407, "us_per_call": 3386.20, "pct": 1.21},
+        {"op": "scratch_alloc", "calls": 14, "ms": 7.997, "us_per_call": 571.21, "pct": 0.20}
+      ]
+    },
+    "decode_single": {
+      "total_ms": 1258.998,
+      "ops": [
+        {"op": "attn_rmsnorm", "calls": 1920, "ms": 2.228, "us_per_call": 1.16, "pct": 0.18},
+        {"op": "qkv_proj", "calls": 1920, "ms": 233.483, "us_per_call": 121.61, "pct": 18.55},
+        {"op": "rope_kv_write", "calls": 1920, "ms": 4.541, "us_per_call": 2.36, "pct": 0.36},
+        {"op": "paged_attention", "calls": 1920, "ms": 93.814, "us_per_call": 48.86, "pct": 7.45},
+        {"op": "o_proj_residual", "calls": 1920, "ms": 102.485, "us_per_call": 53.38, "pct": 8.14},
+        {"op": "ffn_rmsnorm", "calls": 1920, "ms": 1.801, "us_per_call": 0.94, "pct": 0.14},
+        {"op": "gate_up_proj", "calls": 1920, "ms": 424.513, "us_per_call": 221.10, "pct": 33.72},
+        {"op": "down_proj_residual", "calls": 1920, "ms": 206.718, "us_per_call": 107.67, "pct": 16.42},
+        {"op": "final_rmsnorm", "calls": 64, "ms": 0.081, "us_per_call": 1.27, "pct": 0.01},
+        {"op": "lm_head", "calls": 64, "ms": 188.841, "us_per_call": 2950.63, "pct": 15.00},
+        {"op": "scratch_alloc", "calls": 64, "ms": 0.493, "us_per_call": 7.71, "pct": 0.04}
+      ]
+    },
+    "decode_batch": {
+      "total_ms": 2475.300,
+      "ops": [
+        {"op": "attn_rmsnorm", "calls": 1920, "ms": 10.158, "us_per_call": 5.29, "pct": 0.41},
+        {"op": "qkv_proj", "calls": 1920, "ms": 353.987, "us_per_call": 184.37, "pct": 14.30},
+        {"op": "rope_kv_write", "calls": 1920, "ms": 30.854, "us_per_call": 16.07, "pct": 1.25},
+        {"op": "paged_attention", "calls": 1920, "ms": 234.769, "us_per_call": 122.28, "pct": 9.48},
+        {"op": "o_proj_residual", "calls": 1920, "ms": 172.915, "us_per_call": 90.06, "pct": 6.99},
+        {"op": "ffn_rmsnorm", "calls": 1920, "ms": 9.789, "us_per_call": 5.10, "pct": 0.40},
+        {"op": "gate_up_proj", "calls": 1920, "ms": 854.746, "us_per_call": 445.18, "pct": 34.53},
+        {"op": "down_proj_residual", "calls": 1920, "ms": 407.020, "us_per_call": 211.99, "pct": 16.44},
+        {"op": "final_rmsnorm", "calls": 64, "ms": 0.374, "us_per_call": 5.85, "pct": 0.02},
+        {"op": "lm_head", "calls": 64, "ms": 398.617, "us_per_call": 6228.39, "pct": 16.10},
+        {"op": "scratch_alloc", "calls": 64, "ms": 2.072, "us_per_call": 32.37, "pct": 0.08}
+      ]
+    }
+  }
+}

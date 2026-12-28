@@ -1,0 +1,148 @@
+## bench/results/phase8/ab/bench_batched_decode_f32.txt
+c=1         unbatched_tok_s    before med    48.07 [40.95,55.16] spread  29.6%  after med    51.74 [41.79,54.01] spread  23.6%  ratio 1.076x  n=5/5
+      before: 55.16 48.07 40.95 49.05 47.37
+      after : 51.74 54.01 41.79 52.33 51.23
+c=1         batched_tok_s      before med    47.78 [45.59,51.79] spread  13.0%  after med    54.00 [49.53,56.72] spread  13.3%  ratio 1.130x  n=5/5
+      before: 51.79 49.61 45.59 47.78 46.89
+      after : 56.72 54.00 50.48 49.53 54.12
+c=1         unbatched_tpot_ms  before med    19.39 [16.89,22.75] spread  30.2%  after med    18.60 [18.08,23.52] spread  29.2%  ratio 1.042x  n=5/5
+      before: 16.89 19.39 22.75 19.17 19.84
+      after : 18.60 18.08 23.52 18.52 18.69
+c=1         batched_tpot_ms    before med    19.81 [18.43,20.87] spread  12.3%  after med    18.07 [17.01,19.72] spread  15.0%  ratio 1.096x  n=5/5
+      before: 18.43 18.86 20.87 19.81 20.27
+      after : 17.01 18.07 18.99 19.72 17.57
+c=2         unbatched_tok_s    before med    47.53 [46.06,58.71] spread  26.6%  after med    51.67 [49.54,56.43] spread  13.3%  ratio 1.087x  n=5/5
+      before: 58.71 49.35 46.65 47.53 46.06
+      after : 51.67 49.54 50.71 52.33 56.43
+c=2         batched_tok_s      before med    71.65 [69.03,84.58] spread  21.7%  after med    85.99 [79.84,91.96] spread  14.1%  ratio 1.200x  n=5/5
+      before: 84.58 69.03 71.65 75.26 71.38
+      after : 85.61 87.40 79.84 85.99 91.96
+c=2         unbatched_tpot_ms  before med    39.88 [32.29,41.83] spread  23.9%  after med    37.99 [34.70,39.57] spread  12.8%  ratio 1.050x  n=5/5
+      before: 32.29 39.35 41.51 39.88 41.83
+      after : 37.99 39.57 38.66 37.63 34.70
+c=2         batched_tpot_ms    before med    25.43 [20.60,26.71] spread  24.0%  after med    21.54 [20.47,23.17] spread  12.5%  ratio 1.181x  n=5/5
+      before: 20.60 26.71 25.43 24.16 26.36
+      after : 21.54 21.79 23.17 20.47 20.81
+c=4         unbatched_tok_s    before med    49.94 [45.95,51.73] spread  11.6%  after med    55.80 [50.63,67.61] spread  30.4%  ratio 1.117x  n=5/5
+      before: 46.46 49.94 50.05 51.73 45.95
+      after : 50.63 62.82 54.31 67.61 55.80
+c=4         batched_tok_s      before med   111.42 [103.76,124.60] spread  18.7%  after med   134.62 [127.90,142.91] spread  11.1%  ratio 1.208x  n=5/5
+      before: 106.40 124.60 103.76 115.32 111.42
+      after : 137.26 134.62 127.90 142.91 133.32
+c=4         unbatched_tpot_ms  before med    77.43 [74.89,84.75] spread  12.7%  after med    70.59 [57.51,77.23] spread  27.9%  ratio 1.097x  n=5/5
+      before: 83.37 77.43 76.14 74.89 84.75
+      after : 77.23 62.27 71.92 57.51 70.59
+c=4         batched_tpot_ms    before med    31.62 [28.40,33.33] spread  15.6%  after med    26.32 [25.39,27.64] spread   8.5%  ratio 1.201x  n=5/5
+      before: 32.66 28.40 33.33 28.64 31.62
+      after : 26.01 26.65 27.64 25.39 26.32
+c=8         unbatched_tok_s    before med    50.51 [45.75,52.23] spread  12.8%  after med    56.92 [45.03,67.97] spread  40.3%  ratio 1.127x  n=5/5
+      before: 50.51 50.04 45.75 52.23 50.68
+      after : 52.26 67.97 65.69 56.92 45.03
+c=8         batched_tok_s      before med   148.02 [127.40,152.17] spread  16.7%  after med   191.79 [138.50,214.88] spread  39.8%  ratio 1.296x  n=5/5
+      before: 142.61 149.78 127.40 148.02 152.17
+      after : 190.03 214.88 191.79 193.10 138.50
+c=8         unbatched_tpot_ms  before med   152.99 [146.76,167.54] spread  13.6%  after med   136.87 [112.12,174.36] spread  45.5%  ratio 1.118x  n=5/5
+      before: 152.55 154.07 167.54 146.76 152.99
+      after : 149.83 112.12 118.05 136.87 174.36
+c=8         batched_tpot_ms    before med    45.47 [43.48,52.50] spread  19.8%  after med    34.93 [32.10,46.18] spread  40.3%  ratio 1.302x  n=5/5
+      before: 46.71 45.47 52.50 44.84 43.48
+      after : 34.96 32.10 34.19 34.93 46.18
+## bench/results/phase8/ab/bench_batched_decode_q8_0.txt
+c=1         unbatched_tok_s    before med    91.60 [88.11,124.97] spread  40.2%  after med    89.66 [79.13,105.26] spread  29.1%  ratio 0.979x  n=5/5
+      before: 124.97 91.60 117.76 91.28 88.11
+      after : 100.17 105.26 88.01 89.66 79.13
+c=1         batched_tok_s      before med    97.07 [81.90,106.19] spread  25.0%  after med   102.49 [73.00,119.73] spread  45.6%  ratio 1.056x  n=5/5
+      before: 106.19 97.07 97.16 89.49 81.90
+      after : 102.49 104.23 119.73 89.53 73.00
+c=1         unbatched_tpot_ms  before med     9.66 [6.78,10.36] spread  37.1%  after med    10.56 [9.02,11.94] spread  27.7%  ratio 0.915x  n=5/5
+      before: 6.78 9.66 7.40 9.89 10.36
+      after : 9.50 9.02 10.79 10.56 11.94
+c=1         batched_tpot_ms    before med     9.46 [8.33,11.24] spread  30.8%  after med     9.19 [7.84,12.95] spread  55.6%  ratio 1.029x  n=5/5
+      before: 8.33 9.46 9.05 10.07 11.24
+      after : 9.18 9.19 7.84 10.52 12.95
+c=2         unbatched_tok_s    before med    95.55 [82.70,101.66] spread  19.8%  after med    92.29 [82.81,134.75] spread  56.3%  ratio 0.966x  n=5/5
+      before: 101.66 96.04 95.55 91.18 82.70
+      after : 134.75 107.50 92.29 90.96 82.81
+c=2         batched_tok_s      before med   132.92 [125.17,138.19] spread   9.8%  after med   149.07 [121.16,154.47] spread  22.3%  ratio 1.122x  n=5/5
+      before: 132.92 130.15 138.19 134.62 125.17
+      after : 154.47 151.62 130.97 149.07 121.16
+c=2         unbatched_tpot_ms  before med    19.42 [17.71,22.08] spread  22.5%  after med    20.72 [13.64,23.39] spread  47.1%  ratio 0.937x  n=5/5
+      before: 17.71 19.01 19.42 20.51 22.08
+      after : 13.64 17.70 20.72 21.04 23.39
+c=2         batched_tpot_ms    before med    13.15 [12.53,13.77] spread   9.4%  after med    11.84 [11.69,15.10] spread  28.8%  ratio 1.111x  n=5/5
+      before: 13.15 13.35 12.53 12.79 13.77
+      after : 11.69 11.84 13.92 11.77 15.10
+c=4         unbatched_tok_s    before med    97.19 [81.78,100.97] spread  19.7%  after med    96.14 [83.88,109.84] spread  27.0%  ratio 0.989x  n=5/5
+      before: 93.74 97.19 100.38 100.97 81.78
+      after : 100.15 109.84 96.14 94.74 83.88
+c=4         batched_tok_s      before med   180.94 [154.29,203.24] spread  27.1%  after med   225.38 [203.53,231.88] spread  12.6%  ratio 1.246x  n=5/5
+      before: 180.94 191.87 203.24 176.73 154.29
+      after : 231.88 225.61 221.18 225.38 203.53
+c=4         unbatched_tpot_ms  before med    37.90 [36.13,45.74] spread  25.4%  after med    40.12 [35.06,46.06] spread  27.4%  ratio 0.945x  n=5/5
+      before: 39.30 37.90 36.13 36.75 45.74
+      after : 38.24 35.06 40.12 40.67 46.06
+c=4         batched_tpot_ms    before med    18.51 [16.24,21.88] spread  30.5%  after med    15.58 [15.08,17.19] spread  13.5%  ratio 1.188x  n=5/5
+      before: 18.51 17.30 16.24 18.97 21.88
+      after : 15.08 15.25 15.58 15.61 17.19
+c=8         unbatched_tok_s    before med    98.25 [82.07,122.94] spread  41.6%  after med   101.10 [86.09,108.72] spread  22.4%  ratio 1.029x  n=5/5
+      before: 98.44 122.94 98.25 90.52 82.07
+      after : 108.72 105.07 100.59 101.10 86.09
+c=8         batched_tok_s      before med   198.08 [191.46,221.44] spread  15.1%  after med   287.48 [263.98,306.44] spread  14.8%  ratio 1.451x  n=5/5
+      before: 216.48 221.44 194.94 198.08 191.46
+      after : 302.64 306.44 286.60 287.48 263.98
+c=8         unbatched_tpot_ms  before med    73.85 [59.20,91.06] spread  43.1%  after med    74.81 [70.17,88.86] spread  25.0%  ratio 0.987x  n=5/5
+      before: 73.71 59.20 73.85 82.49 91.06
+      after : 70.17 72.59 75.78 74.81 88.86
+c=8         batched_tpot_ms    before med    31.95 [28.07,33.37] spread  16.6%  after med    22.55 [21.31,25.21] spread  17.3%  ratio 1.417x  n=5/5
+      before: 28.95 28.07 31.95 32.11 33.37
+      after : 21.60 21.31 22.55 23.45 25.21
+## bench/results/phase8/ab/bench_prefix_f32.txt
+PREFIX_OFF  mean_ttft_ms       before med   274.08 [256.47,281.61] spread   9.2%  after med   112.41 [104.78,120.79] spread  14.2%  ratio 2.438x  n=5/5
+      before: 273.19 281.61 274.08 256.47 280.49
+      after : 113.43 120.79 107.87 112.41 104.78
+PREFIX_OFF  mean_lat_ms        before med   574.59 [547.81,594.14] spread   8.1%  after med   362.56 [325.65,398.47] spread  20.1%  ratio 1.585x  n=5/5
+      before: 575.70 594.14 574.59 547.81 568.58
+      after : 398.46 398.47 359.56 362.56 325.65
+PREFIX_OFF  wall_s             before med     3.45 [3.29,3.57] spread   8.1%  after med     2.18 [1.96,2.40] spread  20.1%  ratio 1.583x  n=5/5
+      before: 3.46 3.57 3.45 3.29 3.42
+      after : 2.40 2.40 2.16 2.18 1.96
+PREFIX_OFF  gen_tok_s          before med    27.81 [26.89,29.17] spread   8.2%  after med    44.05 [40.07,49.02] spread  20.3%  ratio 1.584x  n=5/5
+      before: 27.76 26.89 27.81 29.17 28.10
+      after : 40.08 40.07 44.40 44.05 49.02
+PREFIX_ON   mean_ttft_ms       before med    58.78 [56.71,61.71] spread   8.5%  after med    31.69 [28.98,37.23] spread  26.0%  ratio 1.855x  n=5/5
+      before: 60.83 56.71 57.12 61.71 58.78
+      after : 37.23 33.13 31.09 28.98 31.69
+PREFIX_ON   mean_lat_ms        before med   352.75 [326.75,373.14] spread  13.2%  after med   283.15 [276.89,332.51] spread  19.6%  ratio 1.246x  n=5/5
+      before: 373.14 326.75 349.22 352.75 354.05
+      after : 332.51 285.49 276.89 280.08 283.15
+PREFIX_ON   wall_s             before med     2.12 [1.97,2.24] spread  13.1%  after med     1.70 [1.67,2.00] spread  19.6%  ratio 1.245x  n=5/5
+      before: 2.24 1.97 2.10 2.12 2.13
+      after : 2.00 1.72 1.67 1.69 1.70
+PREFIX_ON   gen_tok_s          before med    45.26 [42.79,48.85] spread  13.4%  after med    56.34 [48.00,57.62] spread  17.1%  ratio 1.245x  n=5/5
+      before: 42.79 48.85 45.73 45.26 45.09
+      after : 48.00 55.88 57.62 56.98 56.34
+## bench/results/phase8/ab/bench_prefix_q8_0.txt
+PREFIX_OFF  mean_ttft_ms       before med   288.13 [274.29,311.53] spread  12.9%  after med   143.00 [130.97,157.70] spread  18.7%  ratio 2.015x  n=5/5
+      before: 311.53 274.29 305.66 288.13 286.44
+      after : 132.98 157.70 143.00 154.63 130.97
+PREFIX_OFF  mean_lat_ms        before med   462.43 [453.69,498.80] spread   9.8%  after med   321.42 [295.38,332.85] spread  11.7%  ratio 1.439x  n=5/5
+      before: 493.51 462.43 498.80 453.69 462.35
+      after : 307.02 331.25 321.42 332.85 295.38
+PREFIX_OFF  wall_s             before med     2.78 [2.73,3.00] spread   9.8%  after med     1.93 [1.78,2.00] spread  11.7%  ratio 1.437x  n=5/5
+      before: 2.97 2.78 3.00 2.73 2.78
+      after : 1.85 1.99 1.93 2.00 1.78
+PREFIX_OFF  gen_tok_s          before med    34.55 [32.03,35.20] spread   9.2%  after med    49.65 [47.94,54.01] spread  12.2%  ratio 1.437x  n=5/5
+      before: 32.36 34.55 32.03 35.20 34.55
+      after : 51.93 48.19 49.65 47.94 54.01
+PREFIX_ON   mean_ttft_ms       before med    50.79 [48.96,55.66] spread  13.2%  after med    29.90 [25.33,30.51] spread  17.3%  ratio 1.699x  n=5/5
+      before: 55.66 51.71 50.79 48.96 50.47
+      after : 29.90 30.11 30.51 25.33 25.52
+PREFIX_ON   mean_lat_ms        before med   223.50 [209.07,242.60] spread  15.0%  after med   192.51 [185.51,214.49] spread  15.1%  ratio 1.161x  n=5/5
+      before: 242.60 223.50 226.83 209.07 217.53
+      after : 185.51 214.49 197.61 192.51 189.37
+PREFIX_ON   wall_s             before med     1.35 [1.26,1.46] spread  15.0%  after med     1.16 [1.12,1.29] spread  14.9%  ratio 1.161x  n=5/5
+      before: 1.46 1.35 1.37 1.26 1.31
+      after : 1.12 1.29 1.19 1.16 1.14
+PREFIX_ON   gen_tok_s          before med    71.32 [65.70,76.22] spread  14.8%  after med    82.82 [74.34,85.83] spread  13.9%  ratio 1.161x  n=5/5
+      before: 65.70 71.32 70.29 76.22 73.26
+      after : 85.83 74.34 80.64 82.82 84.18

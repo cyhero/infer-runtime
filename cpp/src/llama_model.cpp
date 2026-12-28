@@ -1,4 +1,5 @@
 #include "infer/llama_model.hpp"
+#include "infer/op_profile.hpp"
 #include "infer/model_loader.hpp"
 
 #include <algorithm>
@@ -466,17 +467,13 @@ void LlamaModel::linear_forward(const float* x,
             } else {
                 gemm_f32(x, w.f32.data() + n0 * K, y + n0, 1, cn, K);
             }
+        } else if (quant_mode_ == ModelQuantMode::Q8_0) {
+            // Write the thread's column slice straight into y (row stride N): no
+            // per-call temporary allocation and no strided copy.
+            const std::size_t blocks_per_row = K / kQ8GroupSize;
+            gemm_q8_0(x, w.q8.data() + n0 * blocks_per_row, y + n0, M, cn, K, N);
         } else {
-            std::vector<float> tmp(M * cn);
-            if (quant_mode_ == ModelQuantMode::Q8_0) {
-                const std::size_t blocks_per_row = K / kQ8GroupSize;
-                gemm_q8_0(x, w.q8.data() + n0 * blocks_per_row, tmp.data(), M, cn, K);
-            } else {
-                gemm_f32(x, w.f32.data() + n0 * K, tmp.data(), M, cn, K);
-            }
-            for (std::size_t m = 0; m < M; ++m) {
-                std::memcpy(y + m * N + n0, tmp.data() + m * cn, cn * sizeof(float));
-            }
+            gemm_f32(x, w.f32.data() + n0 * K, y + n0, M, cn, K, N);
         }
     });
 }
@@ -524,6 +521,7 @@ void LlamaModel::forward_batch(PagedKVCache& kv,
     const std::size_t KV_D = KV_H * HD;
     const std::size_t gqa_ratio = H / KV_H;
 
+    op_profile::Lap prof((S == 1 ? op_profile::Phase::DecodeSingle : op_profile::Phase::Prefill), op_profile::Op::ScratchAlloc);
     // Gather token embeddings into X[S, D].
     std::vector<float> x(S * D);
     for (std::size_t s = 0; s < S; ++s) {
@@ -547,16 +545,19 @@ void LlamaModel::forward_batch(PagedKVCache& kv,
     for (std::size_t l = 0; l < cfg_.num_hidden_layers; ++l) {
         const auto& lw = layers_[l];
 
+    prof.mark(op_profile::Op::AttnNorm);
         // 1. Pre-attention RMSNorm
         for (std::size_t s = 0; s < S; ++s) {
             rms_norm_row(x.data() + s * D, lw.input_layernorm.data(), xnorm.data() + s * D, D, cfg_.rms_norm_eps);
         }
 
+    prof.mark(op_profile::Op::QkvProj);
         // 2. Batched Q, K, V projections
         linear_forward(xnorm.data(), lw.q_proj, q.data(), S);
         linear_forward(xnorm.data(), lw.k_proj, k.data(), S);
         linear_forward(xnorm.data(), lw.v_proj, v.data(), S);
 
+    prof.mark(op_profile::Op::RopeKvWrite);
         // 3. RoPE + KV write
         for (std::size_t s = 0; s < S; ++s) {
             const std::size_t pos = start_pos + s;
@@ -571,54 +572,86 @@ void LlamaModel::forward_batch(PagedKVCache& kv,
             }
         }
 
-        // 4. GQA Paged Scaled Dot-Product Attention
-        for (std::size_t s = 0; s < S; ++s) {
-            const std::size_t seq_len = start_pos + s + 1;
-            for (std::size_t h = 0; h < H; ++h) {
+    prof.mark(op_profile::Op::Attention);
+        // 4. GQA Paged Scaled Dot-Product Attention (parallel across S * H query heads,
+        //    same decomposition as forward_decode_batch; each (token, head) writes a
+        //    disjoint output slice and only reads KV, so results are bit-identical).
+        const std::size_t total_heads = S * H;
+        auto attn_range = [&](std::size_t t0, std::size_t t1) {
+            for (std::size_t idx = t0; idx < t1; ++idx) {
+                const std::size_t s = idx / H;
+                const std::size_t h = idx % H;
                 const std::size_t kvh = h / gqa_ratio;
                 paged_attention_f32(q.data() + s * Q_D + h * HD,
                                     kv, seq_id, l, kvh,
                                     attn_out.data() + s * Q_D + h * HD,
-                                    seq_len);
+                                    start_pos + s + 1);
             }
+        };
+        if (num_threads_ > 1 && pool_ && total_heads >= 4) {
+            pool_->parallel_run(total_heads, [&](std::size_t tid, std::size_t nt) {
+                attn_range((total_heads * tid) / nt, (total_heads * (tid + 1)) / nt);
+            });
+        } else {
+            attn_range(0, total_heads);
         }
 
+    prof.mark(op_profile::Op::OProj);
         // 5. Output projection + residual
         linear_forward(attn_out.data(), lw.o_proj, o_proj_out.data(), S);
         for (std::size_t i = 0; i < S * D; ++i) {
             x[i] += o_proj_out[i];
         }
 
+    prof.mark(op_profile::Op::FfnNorm);
         // 6. Post-attention RMSNorm
         for (std::size_t s = 0; s < S; ++s) {
             rms_norm_row(x.data() + s * D, lw.post_attention_layernorm.data(), xnorm.data() + s * D, D, cfg_.rms_norm_eps);
         }
 
+    prof.mark(op_profile::Op::GateUpProj);
         // 7. Batched SwiGLU MLP: down_proj(silu(gate_proj(x)) * up_proj(x))
         linear_forward(xnorm.data(), lw.gate_proj, gate.data(), S);
         linear_forward(xnorm.data(), lw.up_proj, up.data(), S);
-        for (std::size_t i = 0; i < S * I; ++i) {
-            const float g = gate[i];
-            const float silu = g / (1.0f + std::exp(-g));
-            gate[i] = silu * up[i];
+    prof.mark(op_profile::Op::SwiGlu);
+        // SwiGLU is elementwise; split the S * I elements across threads (each index is
+        // computed by exactly one thread with the same expression, so bit-identical).
+        auto swiglu_range = [&](std::size_t i0, std::size_t i1) {
+            for (std::size_t i = i0; i < i1; ++i) {
+                const float g = gate[i];
+                const float silu = g / (1.0f + std::exp(-g));
+                gate[i] = silu * up[i];
+            }
+        };
+        const std::size_t swiglu_n = S * I;
+        if (num_threads_ > 1 && pool_ && swiglu_n >= 4096) {
+            pool_->parallel_run(num_threads_, [&](std::size_t tid, std::size_t nt) {
+                swiglu_range((swiglu_n * tid) / nt, (swiglu_n * (tid + 1)) / nt);
+            });
+        } else {
+            swiglu_range(0, swiglu_n);
         }
+    prof.mark(op_profile::Op::DownProj);
         linear_forward(gate.data(), lw.down_proj, down.data(), S);
         for (std::size_t i = 0; i < S * D; ++i) {
             x[i] += down[i];
         }
     }
 
+    prof.mark(op_profile::Op::FinalNorm);
     // 8. Final RMSNorm + LM Head
     if (out_all_logits != nullptr) {
         for (std::size_t s = 0; s < S; ++s) {
             rms_norm_row(x.data() + s * D, final_norm_.data(), xnorm.data() + s * D, D, cfg_.rms_norm_eps);
         }
+    prof.mark(op_profile::Op::LmHead);
         linear_forward(xnorm.data(), lm_head_, out_all_logits, S);
         if (out_last_logits != nullptr) {
             std::memcpy(out_last_logits, out_all_logits + (S - 1) * V, V * sizeof(float));
         }
     } else if (out_last_logits != nullptr) {
         rms_norm_row(x.data() + (S - 1) * D, final_norm_.data(), xnorm.data(), D, cfg_.rms_norm_eps);
+    prof.mark(op_profile::Op::LmHead);
         linear_forward(xnorm.data(), lm_head_, out_last_logits, 1);
     }
 }
@@ -642,6 +675,7 @@ void LlamaModel::forward_decode_batch(PagedKVCache& kv,
     const std::size_t KV_D = KV_H * HD;
     const std::size_t gqa_ratio = H / KV_H;
 
+    op_profile::Lap prof(op_profile::Phase::DecodeBatch, op_profile::Op::ScratchAlloc);
     // Gather token embeddings into X[B, D].
     std::vector<float> x(B * D);
     for (std::size_t b = 0; b < B; ++b) {
@@ -666,16 +700,19 @@ void LlamaModel::forward_decode_batch(PagedKVCache& kv,
     for (std::size_t l = 0; l < cfg_.num_hidden_layers; ++l) {
         const auto& lw = layers_[l];
 
+    prof.mark(op_profile::Op::AttnNorm);
         // 1. Pre-attention RMSNorm
         for (std::size_t b = 0; b < B; ++b) {
             rms_norm_row(x.data() + b * D, lw.input_layernorm.data(), xnorm.data() + b * D, D, cfg_.rms_norm_eps);
         }
 
+    prof.mark(op_profile::Op::QkvProj);
         // 2. Fused cross-sequence Q, K, V projections (shared weight reads across all B sequences)
         linear_forward(xnorm.data(), lw.q_proj, q.data(), B);
         linear_forward(xnorm.data(), lw.k_proj, k.data(), B);
         linear_forward(xnorm.data(), lw.v_proj, v.data(), B);
 
+    prof.mark(op_profile::Op::RopeKvWrite);
         // 3. Per-sequence RoPE + KV write
         for (std::size_t b = 0; b < B; ++b) {
             const auto& slot = slots[b];
@@ -690,6 +727,7 @@ void LlamaModel::forward_decode_batch(PagedKVCache& kv,
             }
         }
 
+    prof.mark(op_profile::Op::Attention);
         // 4. Per-sequence GQA Paged Scaled Dot-Product Attention (parallel across B * H)
         const std::size_t total_heads = B * H;
         if (num_threads_ > 1 && pool_ && total_heads >= 4) {
@@ -718,35 +756,54 @@ void LlamaModel::forward_decode_batch(PagedKVCache& kv,
             }
         }
 
+    prof.mark(op_profile::Op::OProj);
         // 5. Fused cross-sequence output projection + residual
         linear_forward(attn_out.data(), lw.o_proj, o_proj_out.data(), B);
         for (std::size_t i = 0; i < B * D; ++i) {
             x[i] += o_proj_out[i];
         }
 
+    prof.mark(op_profile::Op::FfnNorm);
         // 6. Post-attention RMSNorm
         for (std::size_t b = 0; b < B; ++b) {
             rms_norm_row(x.data() + b * D, lw.post_attention_layernorm.data(), xnorm.data() + b * D, D, cfg_.rms_norm_eps);
         }
 
+    prof.mark(op_profile::Op::GateUpProj);
         // 7. Fused cross-sequence SwiGLU MLP
         linear_forward(xnorm.data(), lw.gate_proj, gate.data(), B);
         linear_forward(xnorm.data(), lw.up_proj, up.data(), B);
-        for (std::size_t i = 0; i < B * I; ++i) {
-            const float g = gate[i];
-            const float silu = g / (1.0f + std::exp(-g));
-            gate[i] = silu * up[i];
+    prof.mark(op_profile::Op::SwiGlu);
+        // SwiGLU is elementwise; split the B * I elements across threads (each index is
+        // computed by exactly one thread with the same expression, so bit-identical).
+        auto swiglu_range = [&](std::size_t i0, std::size_t i1) {
+            for (std::size_t i = i0; i < i1; ++i) {
+                const float g = gate[i];
+                const float silu = g / (1.0f + std::exp(-g));
+                gate[i] = silu * up[i];
+            }
+        };
+        const std::size_t swiglu_n = B * I;
+        if (num_threads_ > 1 && pool_ && swiglu_n >= 4096) {
+            pool_->parallel_run(num_threads_, [&](std::size_t tid, std::size_t nt) {
+                swiglu_range((swiglu_n * tid) / nt, (swiglu_n * (tid + 1)) / nt);
+            });
+        } else {
+            swiglu_range(0, swiglu_n);
         }
+    prof.mark(op_profile::Op::DownProj);
         linear_forward(gate.data(), lw.down_proj, down.data(), B);
         for (std::size_t i = 0; i < B * D; ++i) {
             x[i] += down[i];
         }
     }
 
+    prof.mark(op_profile::Op::FinalNorm);
     // 8. Final RMSNorm + Fused cross-sequence LM Head
     for (std::size_t b = 0; b < B; ++b) {
         rms_norm_row(x.data() + b * D, final_norm_.data(), xnorm.data() + b * D, D, cfg_.rms_norm_eps);
     }
+    prof.mark(op_profile::Op::LmHead);
     linear_forward(xnorm.data(), lm_head_, out_logits, B);
 }
 

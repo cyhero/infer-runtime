@@ -1,0 +1,70 @@
+### round=1 variant=before quant=f32 mode=bench_batched_decode
+=== Interleaved Batched Decode Benchmark (quant=f32, threads=8, gen_tokens=16, rounds=3) ===
+[c=1] unbatched_tok_s=55.16 batched_tok_s=51.79 speedup=0.94x | unbatched_tpot_ms=16.89 batched_tpot_ms=18.43
+[c=2] unbatched_tok_s=58.71 batched_tok_s=84.58 speedup=1.44x | unbatched_tpot_ms=32.29 batched_tpot_ms=20.60
+[c=4] unbatched_tok_s=46.46 batched_tok_s=106.40 speedup=2.29x | unbatched_tpot_ms=83.37 batched_tpot_ms=32.66
+[c=8] unbatched_tok_s=50.51 batched_tok_s=142.61 speedup=2.82x | unbatched_tpot_ms=152.55 batched_tpot_ms=46.71
+[EQUIVALENCE] batched_vs_unbatched_exact=YES
+### round=1 variant=after quant=f32 mode=bench_batched_decode
+=== Interleaved Batched Decode Benchmark (quant=f32, threads=8, gen_tokens=16, rounds=3) ===
+[c=1] unbatched_tok_s=51.74 batched_tok_s=56.72 speedup=1.10x | unbatched_tpot_ms=18.60 batched_tpot_ms=17.01
+[c=2] unbatched_tok_s=51.67 batched_tok_s=85.61 speedup=1.66x | unbatched_tpot_ms=37.99 batched_tpot_ms=21.54
+[c=4] unbatched_tok_s=50.63 batched_tok_s=137.26 speedup=2.71x | unbatched_tpot_ms=77.23 batched_tpot_ms=26.01
+[c=8] unbatched_tok_s=52.26 batched_tok_s=190.03 speedup=3.64x | unbatched_tpot_ms=149.83 batched_tpot_ms=34.96
+[EQUIVALENCE] batched_vs_unbatched_exact=YES
+### round=2 variant=after quant=f32 mode=bench_batched_decode
+=== Interleaved Batched Decode Benchmark (quant=f32, threads=8, gen_tokens=16, rounds=3) ===
+[c=1] unbatched_tok_s=54.01 batched_tok_s=54.00 speedup=1.00x | unbatched_tpot_ms=18.08 batched_tpot_ms=18.07
+[c=2] unbatched_tok_s=49.54 batched_tok_s=87.40 speedup=1.76x | unbatched_tpot_ms=39.57 batched_tpot_ms=21.79
+[c=4] unbatched_tok_s=62.82 batched_tok_s=134.62 speedup=2.14x | unbatched_tpot_ms=62.27 batched_tpot_ms=26.65
+[c=8] unbatched_tok_s=67.97 batched_tok_s=214.88 speedup=3.16x | unbatched_tpot_ms=112.12 batched_tpot_ms=32.10
+[EQUIVALENCE] batched_vs_unbatched_exact=YES
+### round=2 variant=before quant=f32 mode=bench_batched_decode
+=== Interleaved Batched Decode Benchmark (quant=f32, threads=8, gen_tokens=16, rounds=3) ===
+[c=1] unbatched_tok_s=48.07 batched_tok_s=49.61 speedup=1.03x | unbatched_tpot_ms=19.39 batched_tpot_ms=18.86
+[c=2] unbatched_tok_s=49.35 batched_tok_s=69.03 speedup=1.40x | unbatched_tpot_ms=39.35 batched_tpot_ms=26.71
+[c=4] unbatched_tok_s=49.94 batched_tok_s=124.60 speedup=2.50x | unbatched_tpot_ms=77.43 batched_tpot_ms=28.40
+[c=8] unbatched_tok_s=50.04 batched_tok_s=149.78 speedup=2.99x | unbatched_tpot_ms=154.07 batched_tpot_ms=45.47
+[EQUIVALENCE] batched_vs_unbatched_exact=YES
+### round=3 variant=before quant=f32 mode=bench_batched_decode
+=== Interleaved Batched Decode Benchmark (quant=f32, threads=8, gen_tokens=16, rounds=3) ===
+[c=1] unbatched_tok_s=40.95 batched_tok_s=45.59 speedup=1.11x | unbatched_tpot_ms=22.75 batched_tpot_ms=20.87
+[c=2] unbatched_tok_s=46.65 batched_tok_s=71.65 speedup=1.54x | unbatched_tpot_ms=41.51 batched_tpot_ms=25.43
+[c=4] unbatched_tok_s=50.05 batched_tok_s=103.76 speedup=2.07x | unbatched_tpot_ms=76.14 batched_tpot_ms=33.33
+[c=8] unbatched_tok_s=45.75 batched_tok_s=127.40 speedup=2.78x | unbatched_tpot_ms=167.54 batched_tpot_ms=52.50
+[EQUIVALENCE] batched_vs_unbatched_exact=YES
+### round=3 variant=after quant=f32 mode=bench_batched_decode
+=== Interleaved Batched Decode Benchmark (quant=f32, threads=8, gen_tokens=16, rounds=3) ===
+[c=1] unbatched_tok_s=41.79 batched_tok_s=50.48 speedup=1.21x | unbatched_tpot_ms=23.52 batched_tpot_ms=18.99
+[c=2] unbatched_tok_s=50.71 batched_tok_s=79.84 speedup=1.57x | unbatched_tpot_ms=38.66 batched_tpot_ms=23.17
+[c=4] unbatched_tok_s=54.31 batched_tok_s=127.90 speedup=2.35x | unbatched_tpot_ms=71.92 batched_tpot_ms=27.64
+[c=8] unbatched_tok_s=65.69 batched_tok_s=191.79 speedup=2.92x | unbatched_tpot_ms=118.05 batched_tpot_ms=34.19
+[EQUIVALENCE] batched_vs_unbatched_exact=YES
+### round=4 variant=after quant=f32 mode=bench_batched_decode
+=== Interleaved Batched Decode Benchmark (quant=f32, threads=8, gen_tokens=16, rounds=3) ===
+[c=1] unbatched_tok_s=52.33 batched_tok_s=49.53 speedup=0.95x | unbatched_tpot_ms=18.52 batched_tpot_ms=19.72
+[c=2] unbatched_tok_s=52.33 batched_tok_s=85.99 speedup=1.64x | unbatched_tpot_ms=37.63 batched_tpot_ms=20.47
+[c=4] unbatched_tok_s=67.61 batched_tok_s=142.91 speedup=2.11x | unbatched_tpot_ms=57.51 batched_tpot_ms=25.39
+[c=8] unbatched_tok_s=56.92 batched_tok_s=193.10 speedup=3.39x | unbatched_tpot_ms=136.87 batched_tpot_ms=34.93
+[EQUIVALENCE] batched_vs_unbatched_exact=YES
+### round=4 variant=before quant=f32 mode=bench_batched_decode
+=== Interleaved Batched Decode Benchmark (quant=f32, threads=8, gen_tokens=16, rounds=3) ===
+[c=1] unbatched_tok_s=49.05 batched_tok_s=47.78 speedup=0.97x | unbatched_tpot_ms=19.17 batched_tpot_ms=19.81
+[c=2] unbatched_tok_s=47.53 batched_tok_s=75.26 speedup=1.58x | unbatched_tpot_ms=39.88 batched_tpot_ms=24.16
+[c=4] unbatched_tok_s=51.73 batched_tok_s=115.32 speedup=2.23x | unbatched_tpot_ms=74.89 batched_tpot_ms=28.64
+[c=8] unbatched_tok_s=52.23 batched_tok_s=148.02 speedup=2.83x | unbatched_tpot_ms=146.76 batched_tpot_ms=44.84
+[EQUIVALENCE] batched_vs_unbatched_exact=YES
+### round=5 variant=before quant=f32 mode=bench_batched_decode
+=== Interleaved Batched Decode Benchmark (quant=f32, threads=8, gen_tokens=16, rounds=3) ===
+[c=1] unbatched_tok_s=47.37 batched_tok_s=46.89 speedup=0.99x | unbatched_tpot_ms=19.84 batched_tpot_ms=20.27
+[c=2] unbatched_tok_s=46.06 batched_tok_s=71.38 speedup=1.55x | unbatched_tpot_ms=41.83 batched_tpot_ms=26.36
+[c=4] unbatched_tok_s=45.95 batched_tok_s=111.42 speedup=2.42x | unbatched_tpot_ms=84.75 batched_tpot_ms=31.62
+[c=8] unbatched_tok_s=50.68 batched_tok_s=152.17 speedup=3.00x | unbatched_tpot_ms=152.99 batched_tpot_ms=43.48
+[EQUIVALENCE] batched_vs_unbatched_exact=YES
+### round=5 variant=after quant=f32 mode=bench_batched_decode
+=== Interleaved Batched Decode Benchmark (quant=f32, threads=8, gen_tokens=16, rounds=3) ===
+[c=1] unbatched_tok_s=51.23 batched_tok_s=54.12 speedup=1.06x | unbatched_tpot_ms=18.69 batched_tpot_ms=17.57
+[c=2] unbatched_tok_s=56.43 batched_tok_s=91.96 speedup=1.63x | unbatched_tpot_ms=34.70 batched_tpot_ms=20.81
+[c=4] unbatched_tok_s=55.80 batched_tok_s=133.32 speedup=2.39x | unbatched_tpot_ms=70.59 batched_tpot_ms=26.32
+[c=8] unbatched_tok_s=45.03 batched_tok_s=138.50 speedup=3.08x | unbatched_tpot_ms=174.36 batched_tpot_ms=46.18
+[EQUIVALENCE] batched_vs_unbatched_exact=YES
